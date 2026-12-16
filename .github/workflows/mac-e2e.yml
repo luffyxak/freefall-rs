@@ -5,7 +5,9 @@ name: mac e2e
 # receive screen frames and finish a scripted dry-run task?
 on:
   push:
-    branches: [mac-e2e]
+    paths: ["brain/**", "app/**", ".github/workflows/mac-e2e.yml"]
+  pull_request:
+    paths: ["brain/**", "app/**", ".github/workflows/mac-e2e.yml"]
   workflow_dispatch:
 
 jobs:
@@ -34,3 +36,4 @@ jobs:
           sleep 1
           kill %1 || true
           echo "===== brain log"; cat brain.log
+          grep -q 'task 1 done' client.log || { echo "the scripted task did not finish"; exit 1; }
