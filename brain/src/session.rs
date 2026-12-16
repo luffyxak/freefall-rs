@@ -19,7 +19,7 @@ use crate::elements::ElementStore;
 use crate::frame::{Frame, FrameRing, SessionClock};
 use crate::instant;
 use crate::prompt_text::BACKGROUND_HINT;
-use crate::provider::{KEY_ENVS, Provider, VENDOR_NAMES, api_key, key_vendor, split_spec};
+use crate::provider::{KEY_ENVS, Provider, VENDOR_NAMES, api_key, key_vendor};
 use crate::tasks::{Task, TaskStore};
 use crate::util::take;
 
@@ -255,6 +255,8 @@ pub struct Session {
     audio: RefCell<Vec<u8>>,
     audio_overflow: Cell<bool>,
     job: RefCell<Option<AbortHandle>>,
+    /// Push to talk being transcribed (listen).
+    transcription: RefCell<Option<AbortHandle>>,
     current: Cell<Option<i64>>,
     stopping: Cell<bool>,
     stopped: RefCell<HashSet<i64>>,
@@ -317,6 +319,7 @@ impl Session {
             audio: RefCell::default(),
             audio_overflow: Cell::new(false),
             job: RefCell::new(None),
+            transcription: RefCell::new(None),
             current: Cell::new(None),
             stopping: Cell::new(false),
             stopped: RefCell::default(),
@@ -610,16 +613,24 @@ impl Session {
                     );
                     return Ok(());
                 }
+                // Both are ordinary at the talk keys, not protocol errors: a
+                // tap shorter than the mic's start-up sends no PCM, and a
+                // second utterance can end while the first is transcribing.
+                if self.transcription.borrow().as_ref().is_some_and(|h| !h.is_finished()) {
+                    self.audio.borrow_mut().clear(); // never prepend it to the next utterance
+                    self.emit("error", json!({"code": "audio_busy", "message": "Still transcribing, try again"}));
+                    return Ok(());
+                }
                 if self.audio.borrow().is_empty() {
                     self.emit("error", json!({"code": "audio_empty", "message": "No audio: hold the talk keys"}));
                     return Ok(());
                 }
-                self.audio.borrow_mut().clear();
-                // Speech to text is not part of this port (README): say so instead of guessing.
-                self.emit(
-                    "error",
-                    json!({"code": "audio", "message": "Speech to text is not in the Rust brain yet. You can still type."}),
-                );
+                // Where a spoken "click" lands: the pointer when the talk keys were released.
+                self.request_pointer.set(point(d.get("pointer")));
+                let pcm = std::mem::take(&mut *self.audio.borrow_mut());
+                let me = self.clone();
+                let h = tokio::task::spawn_local(async move { me.listen(pcm).await });
+                *self.transcription.borrow_mut() = Some(h.abort_handle());
             }
             "input.text.append" => {
                 self.request_pointer.set(point(d.get("pointer")));
@@ -1182,12 +1193,76 @@ impl Session {
         self.label("Listening");
     }
 
+    // ----------------------------------------------------------- listen
+    /// Push to talk: transcribe, then run the words as a task (session.listen).
+    async fn listen(self: &Rc<Self>, pcm: Vec<u8>) {
+        use crate::stt::{SttError, clean_transcript, heard_speech, is_stop};
+        let spec = self.cfg.stt.trim().to_string();
+        let audio_error = |m: String| self.emit("error", json!({"code": "audio", "message": m}));
+        if spec.is_empty() || spec == "off" {
+            audio_error("Voice is off. Run freefall setup to turn on push to talk. You can still type.".into());
+            return;
+        }
+        // Silence is never transcribed (nor sent to a cloud speech service).
+        let result = if heard_speech(&pcm, 24000) {
+            crate::stt::transcribe(&spec, &self.cfg.stt_language, &pcm, 24000).await
+        } else {
+            Ok(String::new())
+        };
+        let text = match result {
+            Ok(t) => t,
+            Err(SttError::MissingKey(label, env)) => {
+                audio_error(format!(
+                    "No key for {label} speech to text. Add it with freefall setup (or set {env}), or pick Whisper on this Mac. You can still type."
+                ));
+                return;
+            }
+            Err(SttError::User(m)) => {
+                audio_error(m);
+                return;
+            }
+            Err(SttError::Other(e)) => {
+                eprintln!("speech to text failed: {e}");
+                audio_error(if crate::stt::local_model(&spec).is_some() {
+                    "On-device speech failed. Try typing.".into()
+                } else {
+                    "Transcription failed. Try typing.".into()
+                });
+                return;
+            }
+        };
+        // Speech-to-text writes noise as tags ("[BLANK_AUDIO]", "(coughing)"):
+        // those are not a request, so nothing is planned for them.
+        let text = clean_transcript(&text);
+        if text.is_empty() {
+            audio_error("No speech heard".into());
+            return;
+        }
+        if is_stop(&text) {
+            // "stop", "arrête", "توقف" ...: stop like Esc twice, even while a task runs.
+            self.stop(true).await;
+            return;
+        }
+        match self.start(&text, None, None, None, None, true).await {
+            Ok(_) => {}
+            Err(Fault::MissingKey(m)) => self.emit("error", json!({"code": "missing_key", "message": m})),
+            Err(_) => audio_error("Speech recognized. Task did not start.".into()),
+        }
+    }
+
     // ---------------------------------------------------------- stop/close
     pub async fn stop(&self, notify: bool) {
         self.stopping.set(true);
         self.audio.borrow_mut().clear();
         self.audio_overflow.set(false);
         self.fresh_after.set(Some(self.clock.now()));
+        let me = tokio::task::try_id();
+        let listening = self.transcription.borrow_mut().take();
+        if let Some(h) = listening {
+            if me != Some(h.id()) && !h.is_finished() {
+                h.abort();
+            }
+        }
         let job = self.job.borrow_mut().take();
         if let Some(h) = job {
             if !h.is_finished() {
@@ -1380,8 +1455,7 @@ pub fn reported_name(k: &str) -> String {
 }
 
 pub fn voice_stays_local(stt: &str) -> bool {
-    let (vendor, model) = split_spec(stt);
-    vendor == "whisper-local" || (vendor == "local" && !model.is_empty())
+    crate::stt::stays_local(stt)
 }
 
 /// Width and height of a baseline or progressive JPEG, read from its SOF marker.

@@ -1,7 +1,7 @@
 [package]
 name = "freefall-brain"
 description = "Freefall's brain in Rust: the planner loop, safety gate, command parser and the v1 WebSocket server the Freefall apps talk to"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2024"
 rust-version = "1.85"
 license = "MIT"
@@ -24,11 +24,21 @@ futures-util = { version = "0.3", default-features = false, features = ["sink", 
 unicode-normalization = "0.1"
 caseless = "0.2"
 image = { version = "0.25", default-features = false, features = ["jpeg", "png"] }
-reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "stream", "json"] }
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "stream", "json", "multipart"] }
 base64 = "0.22"
 getrandom = "0.3"
 percent-encoding = "2"
 url = "2"
+sha2 = "0.10"
+toml = { version = "0.9", default-features = false, features = ["parse", "display", "serde"] }
+whisper-rs = { version = "0.16", optional = true }
+
+[features]
+default = ["whisper"]
+# Whisper speech to text on this computer (needs cmake and a C++ compiler to build).
+whisper = ["dep:whisper-rs"]
+# GPU speech to text on Apple silicon.
+metal = ["whisper", "whisper-rs/metal"]
 
 [profile.release]
 lto = true

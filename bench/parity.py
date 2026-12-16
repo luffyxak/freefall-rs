@@ -48,7 +48,7 @@ FRAMES = [jpeg(i) for i in range(64)]
 class Scenario:
     name: str
     create: dict
-    steps: list  # ("text", str) | ("event", type, data) | ("sleep", s) | ("frame",)
+    steps: list  # ("text", str) | ("event", type, data) | ("sleep", s) | ("audio", seconds, loud)
     env: dict = field(default_factory=dict)
     script: list[str] | None = None
     provider: str = "fake:demo"
@@ -190,7 +190,34 @@ SCENARIOS = [
         script=['type "one"\nwait 2000\ntype "two"\ndone "typed"\n'],
         env={"FREEFALL_FAKE_CHUNK_MS": "20"},
     ),
+    # Push to talk. Both fake brains transcribe with the fake recognizer
+    # ("fake:search"), so speech becomes the task "search".
+    Scenario(
+        "push to talk starts a task",
+        base_create("background", target="Notes"),
+        [("audio", 1.0, True), ("event", "input.audio.end", {})],
+        script=['type "hello"\ndone "searched"\n'],
+    ),
+    Scenario(
+        "push to talk with only silence",
+        base_create("background", target="Notes"),
+        [("audio", 1.0, False), ("event", "input.audio.end", {})],
+        settle=1.0,
+    ),
+    Scenario(
+        "push to talk tap without audio",
+        base_create("background", target="Notes"),
+        [("event", "input.audio.end", {})],
+        settle=1.0,
+    ),
 ]
+
+
+def pcm(seconds: float, loud: bool) -> bytes:
+    n = int(24000 * seconds)
+    if not loud:
+        return bytes(2 * n)
+    return b"".join(struct.pack("<h", ((i % 48) - 24) * 500) for i in range(n))
 
 
 def normalize(ev: dict, names: dict) -> dict:
@@ -292,6 +319,10 @@ async def run_one(cmd: list[str], sc: Scenario, tmp: str) -> tuple[list[dict], f
                     await ws.send(json.dumps({"type": step[1], "data": step[2]}))
                 elif step[0] == "sleep":
                     await asyncio.sleep(step[1])
+                elif step[0] == "audio":
+                    data = pcm(step[1], step[2])
+                    for i in range(0, len(data), 4800):  # 100 ms chunks, like the app
+                        await ws.send(struct.pack(">BdI", 2, time.monotonic(), i // 4800) + data[i : i + 4800])
             # Wait until the brain has been quiet for a while (or the settle limit).
             last, quiet = -1, 0
             deadline = time.monotonic() + sc.settle + 20

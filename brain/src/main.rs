@@ -12,8 +12,13 @@ const VERSION: &str = env!("CARGO_PKG_VERSION");
 const USAGE: &str = "freefall (Rust brain)
 
 usage:
+  freefall                     start the brain with your saved settings (runs setup the first time)
+  freefall setup               pick the model, save its key, pick voice; saved for next time
   freefall serve [--host 127.0.0.1] [--port 8765] [--provider SPEC] [--decider SPEC]
-                 [--stt SPEC] [--stt-language CODE] [--runs-dir DIR] [--pointer P]
+                 [--stt SPEC] [--stt-language CODE] [--runs-dir DIR] [--pointer P] [--config FILE]
+  freefall speech-model list | install [whisper:base|small|turbo|tiny]
+  freefall transcribe FILE.wav [--stt SPEC] [--stt-language CODE]
+                               speech to text on a recording (checks your voice setup)
   freefall mcp                 MCP tools over stdio, driving the app's session
   freefall fake-brain --data-dir DIR [--provider fake:demo]
                                scripted model on a free loopback port (client tests)
@@ -59,12 +64,20 @@ fn runtime() -> tokio::runtime::Runtime {
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let Some(cmd) = args.first().cloned() else {
-        eprintln!("{USAGE}");
-        return ExitCode::from(2);
+        return match cmd_default() {
+            Ok(code) => ExitCode::from(code),
+            Err(e) => {
+                eprintln!("error: {e}");
+                ExitCode::from(2)
+            }
+        };
     };
     let rest = &args[1..];
     let out = match cmd.as_str() {
         "serve" => cmd_serve(rest),
+        "setup" => cmd_setup(rest),
+        "speech-model" => cmd_speech_model(rest),
+        "transcribe" => cmd_transcribe(rest),
         "fake-brain" => cmd_fake_brain(rest),
         "mcp" => cmd_mcp(rest),
         "version" | "--version" | "-V" => {
@@ -90,17 +103,95 @@ fn has_key(spec: &str) -> bool {
     key_vendor(spec).is_none_or(|v| api_key(&v).is_some())
 }
 
+/// Plain `freefall`: setup the first time, then serve with the saved settings.
+fn cmd_default() -> Result<u8, String> {
+    if !freefall_brain::config::config_path().is_file() {
+        if !std::io::IsTerminal::is_terminal(&std::io::stdin()) {
+            return Err(format!("no settings yet: run `freefall setup` first\n\n{USAGE}"));
+        }
+        println!("No settings yet. Let's set Freefall up (takes a minute).\n");
+        runtime().block_on(freefall_brain::setup::run())?;
+        println!();
+    }
+    cmd_serve(&[])
+}
+
+fn cmd_setup(args: &[String]) -> Result<u8, String> {
+    check_flags(args, &[])?;
+    runtime().block_on(freefall_brain::setup::run())?;
+    Ok(0)
+}
+
+fn cmd_speech_model(args: &[String]) -> Result<u8, String> {
+    use freefall_brain::stt;
+    match args.first().map(String::as_str) {
+        None | Some("list") => {
+            println!("Speech models (Whisper on this computer), saved in {}:", stt::path_display(&stt::models_root()));
+            for m in stt::MODELS {
+                let mark = if stt::installed(m) { "downloaded" } else { "-" };
+                println!("  {:<15} {:<11} {}", m.spec, mark, m.about);
+            }
+            Ok(0)
+        }
+        Some("install") => {
+            let spec = args.get(1).map(String::as_str).unwrap_or(stt::DEFAULT_LOCAL);
+            let m = stt::local_model(spec).ok_or(format!("unknown speech model {spec}: try whisper:base"))?;
+            if stt::installed(m) {
+                println!("{} is already downloaded.", m.spec);
+                return Ok(0);
+            }
+            let path = runtime().block_on(stt::install(m, stt::progress_printer(m)))?;
+            println!("Saved {}", stt::path_display(&path));
+            Ok(0)
+        }
+        Some(other) => Err(format!("unknown speech-model command {other}: use list or install")),
+    }
+}
+
+fn cmd_transcribe(args: &[String]) -> Result<u8, String> {
+    let file = args.first().filter(|a| !a.starts_with("--")).ok_or("transcribe needs a WAV file")?.clone();
+    check_flags(&args[1..], &["--stt", "--stt-language", "--config"])?;
+    let (mut cfg, _) = Config::load_from(flag(args, "--config")?.as_deref())?;
+    if let Some(v) = flag(args, "--stt")? {
+        cfg.stt = v;
+    }
+    if let Some(v) = flag(args, "--stt-language")? {
+        cfg.stt_language = v;
+    }
+    freefall_brain::setup::load_saved_keys(&cfg);
+    let wav = std::fs::read(&file).map_err(|e| format!("cannot read {file}: {e}"))?;
+    // The same checks push to talk makes: silence is never sent to the
+    // recognizer, and noise tags like "[BLANK_AUDIO]" count as nothing heard.
+    let (pcm, rate) = freefall_brain::stt::read_wav(&wav)?;
+    if !freefall_brain::stt::heard_speech(&pcm, rate) {
+        eprintln!("No speech heard");
+        return Ok(1);
+    }
+    let t0 = std::time::Instant::now();
+    let raw = runtime().block_on(freefall_brain::stt::transcribe_wav(&cfg.stt, &cfg.stt_language, &wav))?;
+    eprintln!("({} in {} ms)", cfg.stt, t0.elapsed().as_millis());
+    let text = freefall_brain::stt::clean_transcript(&raw);
+    if text.is_empty() {
+        eprintln!("No speech heard");
+        return Ok(1);
+    }
+    println!("{text}");
+    Ok(0)
+}
+
 fn cmd_serve(args: &[String]) -> Result<u8, String> {
+    use freefall_brain::stt;
     check_flags(
         args,
         &["--host", "--port", "--provider", "--decider", "--stt", "--stt-language", "--runs-dir", "--pointer", "--config"],
     )?;
-    let mut cfg = Config::load()?;
-    let host = flag(args, "--host")?.unwrap_or_else(|| "127.0.0.1".into());
-    let port: u16 = match flag(args, "--port")? {
-        Some(p) => p.parse().map_err(|_| format!("invalid --port {p}"))?,
-        None => 8765,
-    };
+    let (mut cfg, file) = Config::load_from(flag(args, "--config")?.as_deref())?;
+    if let Some(h) = flag(args, "--host")? {
+        cfg.host = h;
+    }
+    if let Some(p) = flag(args, "--port")? {
+        cfg.port = p.parse().map_err(|_| format!("invalid --port {p}"))?;
+    }
     if let Some(v) = flag(args, "--provider")? {
         cfg.provider = v;
     }
@@ -119,9 +210,12 @@ fn cmd_serve(args: &[String]) -> Result<u8, String> {
     if let Some(v) = flag(args, "--pointer")? {
         cfg.pointer = v;
     }
+    stt::normalize_language(&cfg.stt_language)?;
+    freefall_brain::setup::load_saved_keys(&cfg);
+    let (host, port) = (cfg.host.clone(), cfg.port);
     println!("freefall {VERSION} (Rust brain, {} {})", std::env::consts::OS, std::env::consts::ARCH);
-    if flag(args, "--config")?.is_some() {
-        println!("note: --config is ignored: this brain reads FREEFALL_* environment variables only");
+    if let Some(f) = &file {
+        println!("settings: {}", stt::path_display(f));
     }
     let decider_vendor = cfg.decider.split(':').next().unwrap_or("").to_string();
     if decider_vendor != "fake" && decider_vendor != "local" {
@@ -132,11 +226,23 @@ fn cmd_serve(args: &[String]) -> Result<u8, String> {
         let vendor = key_vendor(&cfg.provider).unwrap_or_default();
         let env = KEY_ENVS.iter().find(|(k, _)| *k == vendor).map(|(_, e)| e[0]).unwrap_or("a key");
         println!(
-            "note: model {} needs {env}, which is not set: tasks will fail until you export {env}=... before starting this brain, or pick another model",
+            "note: model {} needs {env}, which is not saved: tasks will fail until you run `freefall setup` (or export {env}=...), or pick another model",
             cfg.provider
         );
     }
-    println!("note: push to talk is not in the Rust brain yet: type tasks instead");
+    let mut download = None;
+    match stt::local_model(&cfg.stt) {
+        Some(m) if stt::installed(m) => {
+            println!("voice: push to talk with {} on this computer (audio never leaves it)", m.spec);
+            stt::preload(&cfg.stt);
+        }
+        Some(m) => {
+            println!("voice: downloading {} once ({:.0} MB); push to talk works when it finishes", m.spec, m.bytes as f64 / 1e6);
+            download = Some(m);
+        }
+        None if cfg.stt == "off" || cfg.stt.is_empty() => println!("voice: off (type tasks; `freefall setup` turns it on)"),
+        None => println!("voice: push to talk with {}", cfg.stt),
+    }
     if std::env::var("FREEFALL_EXIT_WITH_APP").as_deref() == Ok("1") {
         exit_with_app();
     }
@@ -159,6 +265,19 @@ fn cmd_serve(args: &[String]) -> Result<u8, String> {
             "brain listening on ws://{host}:{port}/v1/session (provider={} decider={})",
             cfg.provider, cfg.decider
         );
+        println!("open the Freefall app now; it connects to this brain. Ctrl+C stops it.");
+        if let Some(m) = download {
+            let spec = cfg.stt.clone();
+            tokio::task::spawn_local(async move {
+                match stt::install(m, stt::progress_printer(m)).await {
+                    Ok(_) => {
+                        println!("voice: {} ready", m.spec);
+                        stt::preload(&spec);
+                    }
+                    Err(e) => println!("\nvoice: {e}"),
+                }
+            });
+        }
         tokio::select! {
             r = server::serve(listener, port, cfg) => r.map(|_| 0),
             _ = tokio::signal::ctrl_c() => Ok(0),
@@ -302,7 +421,7 @@ fn cmd_mcp(args: &[String]) -> Result<u8, String> {
         return Err("MCP over HTTP is not in the Rust brain yet: use stdio (`freefall mcp`)".into());
     }
     check_flags(args, &[])?;
-    let port: u16 = std::env::var("FREEFALL_PORT").ok().and_then(|p| p.parse().ok()).unwrap_or(8765);
+    let port: u16 = std::env::var("FREEFALL_PORT").ok().and_then(|p| p.parse().ok()).unwrap_or_else(|| Config::load_from(None).map(|(c, _)| c.port).unwrap_or(8765));
     let rt = runtime();
     let local = tokio::task::LocalSet::new();
     local.block_on(&rt, async move {

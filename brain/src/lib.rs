@@ -18,6 +18,8 @@ pub mod prompt_text;
 pub mod provider;
 pub mod server;
 pub mod session;
+pub mod setup;
+pub mod stt;
 pub mod tasks;
 pub mod text;
 #[rustfmt::skip]

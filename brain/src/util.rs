@@ -78,3 +78,14 @@ pub fn py_round(v: f64) -> i64 {
         r as i64
     }
 }
+
+/// "~/x" -> "$HOME/x".
+pub fn expand_home(p: &str) -> String {
+    match p.strip_prefix("~/").or(if p == "~" { Some("") } else { None }) {
+        Some(rest) => {
+            let home = std::env::var("HOME").unwrap_or_default();
+            if rest.is_empty() { home } else { format!("{home}/{rest}") }
+        }
+        None => p.to_string(),
+    }
+}

@@ -1,5 +1,6 @@
-//! Configuration (config.py): defaults, FREEFALL_* environment, CLI overrides.
-//! The TOML config file is not read by this port (see README).
+//! Configuration (config.py). Lookup order, later wins: defaults,
+//! ~/.config/freefall/config.toml (or --config PATH), FREEFALL_* environment,
+//! CLI flags.
 
 pub const DEFAULT_MAX_TURNS: usize = 6;
 pub const DRIVE_MAX_TURNS: usize = 10;
@@ -25,6 +26,8 @@ pub struct Config {
     pub ring_size: usize,
     pub data_dir: String,
     pub runs_dir: String,
+    pub host: String,
+    pub port: u16,
 }
 
 impl Default for Config {
@@ -49,6 +52,8 @@ impl Default for Config {
             ring_size: 8,
             data_dir: "~/.freefall".into(),
             runs_dir: "runs".into(),
+            host: "127.0.0.1".into(),
+            port: 8765,
         }
     }
 }
@@ -72,7 +77,75 @@ fn boolean(name: &str, raw: &str) -> Result<bool, String> {
 impl Config {
     /// Defaults, then FREEFALL_* environment variables.
     pub fn load() -> Result<Config, String> {
+        Self::load_from(None).map(|(c, _)| c)
+    }
+
+    /// Defaults, the config file (`path`, else the user's file if it exists),
+    /// then FREEFALL_* environment variables. Also returns the file read, if any.
+    pub fn load_from(path: Option<&str>) -> Result<(Config, Option<std::path::PathBuf>), String> {
         let mut c = Config::default();
+        let file = match path {
+            Some(p) => Some(std::path::PathBuf::from(crate::util::expand_home(p))),
+            None => Some(config_path()).filter(|p| p.is_file()),
+        };
+        if let Some(f) = &file {
+            let raw = std::fs::read_to_string(f).map_err(|e| format!("cannot read {}: {e}", f.display()))?;
+            let table: toml::Table =
+                raw.trim_start_matches('\u{feff}').parse().map_err(|e| format!("{}: {e}", f.display()))?;
+            c.apply(&table).map_err(|e| format!("{}: {e}", f.display()))?;
+        }
+        c.load_env()?;
+        Ok((c, file))
+    }
+
+    /// Settings from a parsed config file. Unknown names are an error, so a typo is not silently ignored.
+    pub fn apply(&mut self, t: &toml::Table) -> Result<(), String> {
+        fn text(k: &str, v: &toml::Value) -> Result<String, String> {
+            v.as_str().map(String::from).ok_or(format!("{k} must be text in quotes"))
+        }
+        fn num(k: &str, v: &toml::Value) -> Result<f64, String> {
+            v.as_float().or(v.as_integer().map(|i| i as f64)).ok_or(format!("{k} must be a number"))
+        }
+        fn whole(k: &str, v: &toml::Value) -> Result<i64, String> {
+            v.as_integer().ok_or(format!("{k} must be a whole number"))
+        }
+        fn flag(k: &str, v: &toml::Value) -> Result<bool, String> {
+            v.as_bool().ok_or(format!("{k} must be true or false"))
+        }
+        let size = |k: &str, v: &toml::Value| -> Result<usize, String> {
+            usize::try_from(whole(k, v)?).map_err(|_| format!("{k} cannot be negative"))
+        };
+        for (k, v) in t {
+            match k.replace('-', "_").as_str() {
+                "provider" => self.provider = text(k, v)?,
+                "decider" => self.decider = text(k, v)?,
+                "stt" => self.stt = text(k, v)?,
+                "stt_language" => self.stt_language = text(k, v)?,
+                "max_turns" => self.max_turns = size(k, v)?,
+                "max_seconds" => self.max_seconds = num(k, v)?,
+                "max_tokens" => self.max_tokens = u32::try_from(whole(k, v)?).map_err(|_| format!("{k} is out of range"))?,
+                "frames_per_turn" => self.frames_per_turn = size(k, v)?,
+                "app_response_timeout_s" => self.app_response_timeout_s = num(k, v)?,
+                "coordinate_space" => self.coordinate_space = text(k, v)?,
+                "risk_threshold" => self.risk_threshold = num(k, v)?,
+                "risk_timeout_s" => self.risk_timeout_s = num(k, v)?,
+                "risk_check" => self.risk_check = text(k, v)?,
+                "risk_fast_path" => self.risk_fast_path = flag(k, v)?,
+                "confirmations" => self.confirmations = flag(k, v)?,
+                "pointer" => self.pointer = text(k, v)?,
+                "ring_size" => self.ring_size = size(k, v)?,
+                "data_dir" => self.data_dir = text(k, v)?,
+                "runs_dir" => self.runs_dir = text(k, v)?,
+                "host" => self.host = text(k, v)?,
+                "port" => self.port = u16::try_from(whole(k, v)?).map_err(|_| format!("{k} must be 1 to 65535"))?,
+                other => return Err(format!("unknown setting {other:?}")),
+            }
+        }
+        Ok(())
+    }
+
+    fn load_env(&mut self) -> Result<(), String> {
+        let c = self;
         macro_rules! s {
             ($f:ident, $n:literal) => {
                 if let Some(v) = env($n) {
@@ -110,11 +183,13 @@ impl Config {
         if let Some(v) = env("CONFIRMATIONS") {
             c.confirmations = boolean("CONFIRMATIONS", &v)?;
         }
-        c.validate()?;
-        Ok(c)
+        c.validate()
     }
 
     pub fn validate(&self) -> Result<(), String> {
+        if !(0.0..=1.0).contains(&self.risk_threshold) {
+            return Err("risk_threshold must be between 0 and 1 (check FREEFALL_RISK_THRESHOLD or the config file)".into());
+        }
         if self.data_dir.trim().is_empty() {
             return Err("data_dir cannot be blank (check FREEFALL_DATA_DIR or the config file)".into());
         }
@@ -140,4 +215,13 @@ impl Config {
             DEFAULT_MAX_TURNS
         }
     }
+}
+
+/// ~/.config/freefall/config.toml, the file `freefall setup` writes (same place as Python Freefall).
+pub fn config_path() -> std::path::PathBuf {
+    let base = std::env::var("XDG_CONFIG_HOME")
+        .ok()
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| format!("{}/.config", std::env::var("HOME").unwrap_or_else(|_| ".".into())));
+    std::path::PathBuf::from(base).join("freefall/config.toml")
 }
