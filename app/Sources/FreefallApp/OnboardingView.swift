@@ -416,16 +416,23 @@ struct OnboardingView: View {
         VStack(spacing: 10) {
             ForEach(0..<3, id: \.self) { i in
                 if focus[i] == .done {
-                    permissionDone(Self.permissionInfo[i])
+                    permissionDone(Self.permissionInfo[i]).transition(foldTransition)
                 } else {
-                    permissionRow(i, current: focus[i] == .current)
+                    permissionRow(i, current: focus[i] == .current).transition(foldTransition)
                 }
             }
         }
+        // A switch turned on in System Settings folds its row away smoothly,
+        // and the next row takes the highlight.
+        .animation(reduceMotion ? .easeOut(duration: 0.15) : OBMotion.select, value: grants)
         if grantedCount < 3 {
             Text("Not now? Continue, and turn them on later in Settings > Privacy. If macOS asks to quit and reopen, setup comes back here.")
                 .font(.callout).foregroundStyle(OB.ink2).padding(.top, 12).fixedSize(horizontal: false, vertical: true)
         }
+    }
+
+    var foldTransition: AnyTransition {
+        reduceMotion ? .opacity : .opacity.combined(with: .scale(scale: 0.97, anchor: .top))
     }
 
     /// An allowed permission, folded to one line.
