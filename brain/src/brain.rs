@@ -244,6 +244,8 @@ struct ExtraImage {
 #[derive(Default)]
 struct St {
     task: String,
+    /// Seconds spent waiting on the model this task (request to last token).
+    model_s: f64,
     turn: usize,
     table: Option<ElementTable>,
     pointer_at: Option<(i64, i64)>,
@@ -384,6 +386,11 @@ impl Brain {
     pub fn confirmed(&self) -> Vec<String> {
         self.st.borrow().confirmed.clone()
     }
+    /// Seconds this task spent waiting on the model.
+    pub fn model_seconds(&self) -> f64 {
+        self.st.borrow().model_s
+    }
+
     pub fn said(&self) -> Vec<String> {
         self.st.borrow().said.clone()
     }
@@ -1572,6 +1579,7 @@ impl Brain {
             }
         }
         drop(stream);
+        self.st.borrow_mut().model_s += (self.now() - request_t).max(0.0);
         if let Some(e) = failure {
             for c in children.borrow_mut().drain(..) {
                 c.abort();

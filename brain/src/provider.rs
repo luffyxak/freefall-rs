@@ -3,7 +3,7 @@
 //! Chat Completions (OpenAI, OpenRouter, DeepSeek, Vercel, Ollama, LM Studio,
 //! vLLM), Gemini and Anthropic (API keys only). Each runs in its own local
 //! task and hands chunks over a channel.
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use std::time::Duration;
 
@@ -97,6 +97,39 @@ pub fn base_url(vendor: &str) -> String {
         .to_string()
 }
 
+/// Lowest-latency thinking setting for a control loop (upstream
+/// providers/gemini.py `default_thinking`). Gemini 2.x Flash takes
+/// `thinkingBudget: 0`; 3.x Flash (except 3.8) `thinkingLevel: minimal`;
+/// Gemini 4 and 3.8 Flash `low`; Pro models keep their defaults.
+pub fn default_thinking(model: &str) -> Option<Value> {
+    let (mut major, mut minor) = (2u32, 0u32);
+    if let Some(i) = model.find("gemini-") {
+        let rest = &model[i + 7..];
+        let num: String = rest.chars().take_while(|c| c.is_ascii_digit() || *c == '.').collect();
+        let mut it = num.split('.');
+        if let Some(Ok(m)) = it.next().map(str::parse) {
+            major = m;
+            minor = it.next().and_then(|x| x.parse().ok()).unwrap_or(0);
+        }
+    }
+    if major >= 4 {
+        if ["live", "image", "tts", "embedding", "decision"].iter().any(|t| model.contains(t)) {
+            return None;
+        }
+        return Some(json!({"thinkingLevel": "low"}));
+    }
+    if !model.contains("flash") {
+        return None;
+    }
+    if major < 3 {
+        return Some(json!({"thinkingBudget": 0}));
+    }
+    if major == 3 && minor >= 8 {
+        return Some(json!({"thinkingLevel": "low"}));
+    }
+    Some(json!({"thinkingLevel": "minimal"}))
+}
+
 pub fn env_ms(name: &str) -> Duration {
     let ms: f64 = std::env::var(name).ok().and_then(|s| s.trim().parse().ok()).unwrap_or(0.0);
     Duration::from_secs_f64(ms.max(0.0) / 1000.0)
@@ -119,7 +152,7 @@ pub enum Event {
 pub enum Kind {
     Fake { scripts: Vec<String>, chunk: usize, delay: Duration, first_token: Duration, calls: Cell<usize> },
     OpenAI { key: Option<String>, base: String },
-    Gemini { key: Option<String>, base: String },
+    Gemini { key: Option<String>, base: String, thinking: RefCell<Option<Value>> },
     Anthropic { key: Option<String>, base: String },
 }
 
@@ -167,7 +200,7 @@ impl Provider {
                 let kv = if matches!(vendor.as_str(), "ollama" | "lmstudio" | "vllm") { "openai-compatible" } else { &vendor };
                 Kind::OpenAI { key: api_key(kv), base: base_url(&vendor) }
             }
-            "gemini" => Kind::Gemini { key: api_key("gemini"), base: base_url("gemini") },
+            "gemini" => Kind::Gemini { key: api_key("gemini"), base: base_url("gemini"), thinking: RefCell::new(default_thinking(&model)) },
             "anthropic" => Kind::Anthropic { key: api_key("anthropic"), base: base_url("anthropic") },
             "chatgpt" | "codex" => {
                 return Err("provider 'chatgpt' is not available in this build (the Rust brain has no Codex CLI bridge yet)".into());
@@ -268,7 +301,7 @@ impl Provider {
                 })
                 .await
             }
-            Kind::Gemini { key, base } => {
+            Kind::Gemini { key, base, thinking } => {
                 let system: Vec<&str> = messages.iter().filter(|m| m.role == "system").map(|m| m.content.as_str()).collect();
                 let mut contents: Vec<Value> = messages
                     .iter()
@@ -288,11 +321,19 @@ impl Provider {
                 if !system.is_empty() {
                     payload["systemInstruction"] = json!({"parts": [{"text": system.join("\n\n")}]});
                 }
-                let mut req = client().post(format!("{base}/models/{}:streamGenerateContent?alt=sse", self.model)).json(&payload);
-                if let Some(k) = key {
-                    req = req.header("x-goog-api-key", k);
+                let think = thinking.borrow().clone();
+                if let Some(t) = &think {
+                    payload["generationConfig"]["thinkingConfig"] = t.clone();
                 }
-                sse(req, tx, |ev| {
+                let url = format!("{base}/models/{}:streamGenerateContent?alt=sse", self.model);
+                let build = |payload: &Value| {
+                    let mut req = client().post(&url).json(payload);
+                    if let Some(k) = key {
+                        req = req.header("x-goog-api-key", k);
+                    }
+                    req
+                };
+                let on = |ev: &Value| {
                     if let Some(err) = ev.get("error") {
                         let msg = err.get("message").and_then(Value::as_str).unwrap_or("error");
                         return Err(format!("gemini error: {}", crate::util::take(msg, 200)));
@@ -309,8 +350,21 @@ impl Provider {
                         }
                     }
                     Ok(s)
-                })
-                .await
+                };
+                // Like upstream: a model that rejects the thinking setting fails
+                // with HTTP 400 before any output; retry once without it and keep
+                // it off for this provider.
+                match sse(build(&payload), tx, on).await {
+                    Err(e) if think.is_some() && e.starts_with("HTTP 400 from ") => {
+                        payload["generationConfig"].as_object_mut().map(|g| g.remove("thinkingConfig"));
+                        let r = sse(build(&payload), tx, on).await;
+                        if r.is_ok() {
+                            *thinking.borrow_mut() = None;
+                        }
+                        r
+                    }
+                    r => r,
+                }
             }
             Kind::Anthropic { key, base } => {
                 let system: Vec<&str> = messages.iter().filter(|m| m.role == "system").map(|m| m.content.as_str()).collect();
@@ -432,4 +486,97 @@ pub fn redact(text: &str) -> String {
         out = re.replace_all(&out, *rep).into_owned();
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    #[test]
+    fn thinking_defaults_match_upstream() {
+        assert_eq!(default_thinking("gemini-2.5-flash"), Some(json!({"thinkingBudget": 0})));
+        assert_eq!(default_thinking("gemini-2.5-flash-lite"), Some(json!({"thinkingBudget": 0})));
+        assert_eq!(default_thinking("gemini-2.5-pro"), None);
+        assert_eq!(default_thinking("gemini-3-flash-preview"), Some(json!({"thinkingLevel": "minimal"})));
+        assert_eq!(default_thinking("gemini-3.5-flash-lite"), Some(json!({"thinkingLevel": "minimal"})));
+        assert_eq!(default_thinking("gemini-3.8-flash"), Some(json!({"thinkingLevel": "low"})));
+        assert_eq!(default_thinking("gemini-4-pro"), Some(json!({"thinkingLevel": "low"})));
+        assert_eq!(default_thinking("gemini-4-live"), None);
+        assert_eq!(default_thinking("gemini-3-pro"), None);
+    }
+
+    /// A fake Gemini endpoint that rejects any request carrying
+    /// thinkingConfig with HTTP 400, and streams "ok" otherwise.
+    async fn fake_gemini(seen: Rc<Cell<usize>>) -> String {
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = l.local_addr().unwrap();
+        tokio::task::spawn_local(async move {
+            loop {
+                let (mut s, _) = l.accept().await.unwrap();
+                let mut buf = Vec::new();
+                let mut tmp = [0u8; 8192];
+                loop {
+                    let n = s.read(&mut tmp).await.unwrap();
+                    buf.extend_from_slice(&tmp[..n]);
+                    let text = String::from_utf8_lossy(&buf);
+                    if let Some(h) = text.find("\r\n\r\n") {
+                        let len: usize = text[..h]
+                            .lines()
+                            .find_map(|l| l.to_ascii_lowercase().strip_prefix("content-length:").map(|v| v.trim().parse().unwrap()))
+                            .unwrap_or(0);
+                        if buf.len() >= h + 4 + len {
+                            break;
+                        }
+                    }
+                    if n == 0 {
+                        break;
+                    }
+                }
+                seen.set(seen.get() + 1);
+                let body = String::from_utf8_lossy(&buf).to_string();
+                let resp = if body.contains("thinkingConfig") {
+                    "HTTP/1.1 400 Bad Request\r\ncontent-length: 2\r\nconnection: close\r\n\r\n{}".to_string()
+                } else {
+                    let ev = "data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"ok\"}]}}]}\n\n";
+                    format!("HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{ev}", ev.len())
+                };
+                s.write_all(resp.as_bytes()).await.unwrap();
+                s.shutdown().await.ok();
+            }
+        });
+        format!("http://{addr}")
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn gemini_drops_rejected_thinking_and_keeps_it_off() {
+        tokio::task::LocalSet::new()
+            .run_until(async {
+                let seen = Rc::new(Cell::new(0));
+                let base = fake_gemini(seen.clone()).await;
+                let p = Rc::new(Provider {
+                    vendor: "gemini".into(),
+                    model: "gemini-2.5-flash".into(),
+                    name: "gemini:gemini-2.5-flash".into(),
+                    kind: Kind::Gemini { key: None, base, thinking: RefCell::new(default_thinking("gemini-2.5-flash")) },
+                });
+                for round in 0..2 {
+                    let mut rx = p.stream(vec![Msg { role: "user", content: "hi".into() }], vec![], 64);
+                    let mut out = String::new();
+                    while let Some(ev) = rx.recv().await {
+                        match ev {
+                            Event::Text(t) => out += &t,
+                            Event::Error(e) => panic!("round {round}: {e}"),
+                            Event::Headers => {}
+                        }
+                    }
+                    assert_eq!(out, "ok");
+                }
+                // First call: 400 then retry (2 requests); second call goes straight out without thinking.
+                assert_eq!(seen.get(), 3);
+                let Kind::Gemini { thinking, .. } = &p.kind else { unreachable!() };
+                assert!(thinking.borrow().is_none());
+            })
+            .await;
+    }
 }

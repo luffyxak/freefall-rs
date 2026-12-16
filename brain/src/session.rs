@@ -1018,6 +1018,7 @@ impl Session {
         self.publish_tasks(None);
         self.label("Thinking");
         let limit = Duration::from_secs_f64(self.cfg.max_seconds.max(0.0));
+        let started = std::time::Instant::now();
         let run = async {
             self.fresh().await?;
             *self.planning.borrow_mut() = Some(b.clone());
@@ -1063,6 +1064,15 @@ impl Session {
                     self.remember(&t, &outcome);
                 }
                 if result.status == "done" || result.status == "asked" {
+                    log(&format!(
+                        "task {} {} in {:.1}s ({} turn{}, model {:.1}s)",
+                        t.id,
+                        result.status,
+                        started.elapsed().as_secs_f64(),
+                        result.turns,
+                        if result.turns == 1 { "" } else { "s" },
+                        b.model_seconds()
+                    ));
                     let note = if result.summary.is_empty() { result.status.clone() } else { result.summary.clone() };
                     self.tasks.borrow_mut().note(&note, Some(t.id));
                 } else {
