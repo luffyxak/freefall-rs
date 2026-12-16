@@ -1,8 +1,10 @@
 name: mac app
 
 # Builds the Freefall Mac app (app/, from upstream Freefall, restyled here),
-# takes screenshots of its windows and overlay states on a GitHub Mac, and
-# runs its tests. The screenshots are uploaded as the "ui-shots" artifact.
+# takes screenshots of the overlay states and renders every first-run page
+# (light and dark) on a GitHub Mac, then runs the app's tests. The pictures
+# are uploaded as the "ui-shots" artifact, and also printed to the log as
+# small base64 PNGs between "=====PNG name" and "=====END" lines.
 on:
   push:
     paths: ["app/**", ".github/workflows/app.yml"]
@@ -20,16 +22,31 @@ jobs:
       - name: Build
         working-directory: app
         run: swift build
-      - name: Screenshots
+      - name: Overlay screenshots
         working-directory: app
-        run: scripts/ui-shots.sh all
+        run: scripts/ui-shots.sh overlay
+        continue-on-error: true
+      - name: Render first-run pages
+        working-directory: app
+        run: .build/debug/FreefallApp --render-onboarding ../.scratch/ui/onboarding
         continue-on-error: true
       - uses: actions/upload-artifact@v4
         if: always()
         with:
           name: ui-shots
-          path: .scratch/ui/*.png
+          path: .scratch/ui/
           if-no-files-found: warn
+      - name: Print screenshots
+        if: always()
+        run: |
+          mkdir -p /tmp/small
+          find .scratch/ui -name '*.png' | sort | while read -r f; do
+            name=$(echo "${f#.scratch/ui/}" | tr '/' '_')
+            sips -Z 900 "$f" --out "/tmp/small/$name" >/dev/null
+            echo "=====PNG $name"
+            base64 -b 76 -i "/tmp/small/$name"
+            echo "=====END"
+          done
       - name: Tests
         working-directory: app
         run: scripts/test.sh
