@@ -50,3 +50,6 @@ jobs:
       - name: Tests
         working-directory: app
         run: scripts/test.sh
+      - name: Bundle Freefall.app (release, ad-hoc signed)
+        working-directory: app
+        run: scripts/bundle.sh

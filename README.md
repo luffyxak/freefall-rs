@@ -2,7 +2,7 @@
 
 A Rust port of the brain of [Freefall](https://github.com/walidboulanouar/freefall), the voice and screen computer-use agent by walidboulanouar and the Freefall contributors. Freefall is MIT licensed, and so is this port; the original copyright notice is kept in [LICENSE](LICENSE).
 
-Freefall has two halves. The **app** (Swift on macOS, Rust on Windows and Linux) captures the screen and performs clicks and keystrokes. The **brain** (Python) plans: it sends the screen to a model, checks every action with a safety gate and tells the app what to do. This repository replaces the Python brain with one Rust binary, `freefall`. The apps are unchanged and talk to it over the same WebSocket protocol (`protocol/freefall-protocol.v1.json`).
+Freefall has two halves. The **app** (Swift on macOS, Rust on Windows and Linux) captures the screen and performs clicks and keystrokes. The **brain** (Python) plans: it sends the screen to a model, checks every action with a safety gate and tells the app what to do. This repository replaces the Python brain with one Rust binary, `freefall`. The apps talk to it over the same WebSocket protocol (`protocol/freefall-protocol.v1.json`). The Windows and Linux apps are unchanged; the Mac app is included in `app/` with smoother motion (see [The Mac app](#the-mac-app)).
 
 Ported from upstream commit `b015caa` (2026-12-16).
 
@@ -89,6 +89,29 @@ python bench/parity.py --python /path/to/venv/bin/python --upstream /path/to/fre
 cd clients && FREEFALL_PYTHON=$PWD/../scripts/fake-brain-as-python cargo test -p freefall-client-core --test brain_e2e
 ```
 
+## The Mac app
+
+`app/` is upstream's Swift Mac app (macOS 14 or later) with its first-run window and overlay animations smoothed out. What it looks like at rest is the same; what changed is how it moves:
+
+- **First run:** the step pills stay put and the highlight slides between them. Pages slide a short way in the direction you are going (Back reverses it) with a fade, and the title and body rise in one after the other.
+- **Controls:** buttons sink a little when pressed and lift on hover, and the main button has a soft glow. Choice cards lift on hover and their Selected tag pops in. Segmented choices slide their highlight, switches spring, and status tags swap their symbol.
+- **Permissions:** the Act, See and Hear tiles rise in turn and their check bounces when allowed. A row folds away smoothly when you turn its switch on in System Settings. On the "what is sent" page, a pulse runs along the dots toward who gets the data.
+- **Overlay:** the status pill and the confirm pill grow out of the companion, and the pill stretches to new words instead of jumping.
+
+With Reduce Motion on (System Settings > Accessibility > Display), each of these becomes a short fade or nothing.
+
+Build and run it on your Mac (needs Xcode or the Command Line Tools):
+
+```sh
+cd app && scripts/bundle.sh          # builds app/build/Freefall.app
+freefall                             # start the Rust brain first
+open build/Freefall.app
+```
+
+The app finds a brain that is already listening on `ws://127.0.0.1:8765/v1/session` and uses it, so with `freefall` running it needs no Python. This build is signed ad hoc on your Mac, not by upstream, so macOS asks for Screen Recording, Accessibility and Microphone again.
+
+The `mac app` GitHub workflow builds it on a GitHub Mac, runs its 456 tests and renders every first-run page in light and dark. The animations themselves have only been checked by building them; nobody has watched them on a real Mac yet.
+
 ## Not tested
 
 - **The Mac app, a real screen and a real microphone.** Everything above ran in a Linux VM with a simulated app, or on a GitHub Mac with recorded clips. Nobody has driven a real Mac or talked to this brain through the app yet.
@@ -127,6 +150,7 @@ The Rust brain is about 9,900 lines against upstream's 24,000 lines of Python, m
 ## Layout
 
 - `brain/` the Rust brain (`freefall` binary)
+- `app/` upstream's Swift Mac app, with smoother motion
 - `clients/` upstream's Rust clients for Windows and Linux and the gate crate, unchanged except the gate's close-shortcut rule
 - `protocol/` the wire protocol schema
 - `bench/` parity and speed harnesses
