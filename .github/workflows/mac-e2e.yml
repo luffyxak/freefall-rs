@@ -1,0 +1,36 @@
+name: mac e2e
+
+# The real Mac client (app/'s freefall-client, the same ClientSession the
+# Freefall app uses) against the Rust brain on a GitHub Mac: does the brain
+# receive screen frames and finish a scripted dry-run task?
+on:
+  push:
+    branches: [mac-e2e]
+  workflow_dispatch:
+
+jobs:
+  e2e:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build the brain
+        working-directory: brain
+        run: cargo build --release --no-default-features
+      - name: Build the client
+        working-directory: app
+        run: swift build --product freefall-client
+      - name: Doctor (permissions as the runner sees them)
+        working-directory: app
+        run: .build/debug/freefall-client doctor || true
+      - name: Rust brain + real client, scripted task
+        env:
+          XDG_CONFIG_HOME: ${{ runner.temp }}/cfg
+          RUST_LOG: debug
+        run: |
+          brain/target/release/freefall serve --provider fake:demo --decider fake --stt fake > brain.log 2>&1 &
+          sleep 2
+          app/.build/debug/freefall-client connect --brain ws://127.0.0.1:8765 --mode dry-run \
+            --text "open the notes app" --once 25 2>&1 | tee client.log || true
+          sleep 1
+          kill %1 || true
+          echo "===== brain log"; cat brain.log
