@@ -1,0 +1,10 @@
+#!/bin/sh
+# Lets the client end-to-end tests (which run `$FREEFALL_PYTHON scripts/fake_brain.py ...`)
+# start the Rust brain instead:
+#   FREEFALL_PYTHON=$PWD/scripts/fake-brain-as-python cargo test -p freefall-client-core --test brain_e2e
+# The first argument (the path to fake_brain.py) is dropped.
+here=$(cd "$(dirname "$0")/.." && pwd)
+bin=${FREEFALL_BRAIN_BIN:-$here/brain/target/release/freefall}
+[ -x "$bin" ] || bin=$here/brain/target/debug/freefall
+shift
+exec "$bin" fake-brain "$@"
