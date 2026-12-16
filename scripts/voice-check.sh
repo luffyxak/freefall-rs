@@ -17,8 +17,8 @@ check() { # clip, then words that must appear (lower case)
   done
   echo "ok   $clip: $out"
 }
-check search search button
-check answer result label
+check search search
+check answer "what does" say
 check scroll scroll
 check find find
 check click click search

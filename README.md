@@ -22,6 +22,8 @@ freefall
 
 The first time, it asks three things and saves them: which model plans the clicks (and its API key), how push to talk turns speech into text, and whether to ask before risky actions. After that, `freefall` just starts the brain. Open the Freefall app and it connects by itself. Run `freefall setup` any time to change the answers.
 
+In a terminal, setup is a short animated flow: arrow keys to pick, a hidden key field, a live download bar for the speech model and a summary card at the end. Piped or scripted, it falls back to plain numbered questions. `NO_COLOR=1` drops the colors and `FREEFALL_NO_ANIMATION=1` drops the motion. `cargo run --release --example look` shows the look without changing anything.
+
 - **Keys** go to your macOS login Keychain under `ai.freefall.app`, the same place the Freefall app keeps them. They are never written to the settings file.
 - **Settings** go to `~/.config/freefall/config.toml`. Edit it freely; `freefall setup` keeps what you add.
 

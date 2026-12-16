@@ -23,5 +23,6 @@ pub mod stt;
 pub mod tasks;
 pub mod text;
 #[rustfmt::skip]
+pub mod ui;
 pub mod unitab;
 pub mod util;

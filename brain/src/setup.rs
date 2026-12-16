@@ -8,6 +8,7 @@ use std::path::Path;
 use crate::config::{Config, config_path};
 use crate::provider::{KEY_ENVS, split_spec};
 use crate::stt;
+use crate::ui;
 
 pub const KEYCHAIN_SERVICE: &str = "ai.freefall.app";
 
@@ -202,26 +203,69 @@ fn current() -> toml::Table {
     std::fs::read_to_string(config_path()).ok().and_then(|r| r.parse().ok()).unwrap_or_default()
 }
 
+fn fancy() -> bool {
+    ui::interactive()
+}
+
+/// Header for one question: a styled step in a terminal, a numbered line otherwise.
+fn header(n: usize, title: &str, question: &str) {
+    if fancy() {
+        ui::step(n, 3, title, question);
+    } else {
+        println!("{n}) {question}");
+    }
+}
+
+fn choose(label: &str, options: &[(String, String)], default: usize) -> Result<usize, String> {
+    if fancy() {
+        ui::select(label, options, default)
+    } else {
+        let w = options.iter().map(|o| o.0.chars().count()).max().unwrap_or(0);
+        let lines: Vec<String> = options.iter().map(|(a, b)| format!("{a:<w$}  {b}")).collect();
+        pick(label, &lines, default)
+    }
+}
+
+fn text(label: &str, prompt: &str, default: &str) -> Result<String, String> {
+    if fancy() { ui::input(label, prompt, default, false) } else { ask(prompt, default) }
+}
+
+fn toggle(label: &str, question: &str, default: bool) -> Result<bool, String> {
+    if fancy() { ui::confirm(label, question, default) } else { yes(question, default) }
+}
+
+fn note(s: &str) {
+    if fancy() { ui::info(s) } else { println!("  {s}") }
+}
+
 pub async fn run() -> Result<(), String> {
     let path = config_path();
     let old = current();
     let old_str = |k: &str| old.get(k).and_then(|v| v.as_str()).unwrap_or("").to_string();
-    println!("Freefall setup. Press Enter to keep the choice in [brackets].");
-    println!("Settings go to {}; keys go to {}.\n", stt::path_display(&path), if cfg!(target_os = "macos") {
+    let keys_place = if cfg!(target_os = "macos") {
         "your login Keychain"
     } else {
         "~/.config/freefall/keys.toml (only you can read it)"
-    });
+    };
+    if fancy() {
+        ui::intro("setup · three questions, about a minute");
+        ui::info(&format!("settings go to {}", stt::path_display(&path)));
+        ui::info(&format!("keys go to {keys_place}"));
+        println!();
+    } else {
+        println!("Freefall setup. Press Enter to keep the choice in [brackets].");
+        println!("Settings go to {}; keys go to {keys_place}.\n", stt::path_display(&path));
+    }
 
     // 1. The model that plans.
-    println!("1) Which model should see your screen and plan the clicks?");
-    let names: Vec<String> = MODELS.iter().map(|c| format!("{:<11}{}", c.label, c.note)).collect();
+    header(1, "Model", "Which model should see your screen and plan the clicks?");
+    let names: Vec<(String, String)> = MODELS.iter().map(|c| (c.label.to_string(), c.note.to_string())).collect();
     let old_provider = old_str("provider");
     let default = MODELS
         .iter()
         .position(|c| !old_provider.is_empty() && split_spec(&old_provider).0 == split_spec(c.spec).0)
         .unwrap_or(0);
-    let i = pick("Model", &names, default)?;
+    let i = choose("Model", &names, default)?;
     let choice = &MODELS[i];
     let suggested = if !old_provider.is_empty() && split_spec(&old_provider).0 == split_spec(choice.spec).0 {
         old_provider.clone()
@@ -231,13 +275,13 @@ pub async fn run() -> Result<(), String> {
     let provider = if choice.label == "Demo" {
         choice.spec.to_string()
     } else if choice.label == "Ollama" {
-        let m = ask("Ollama model name (as in `ollama list`)", split_spec(&suggested).1.as_str())?;
+        let m = text("Ollama", "Ollama model name (as in `ollama list`)", split_spec(&suggested).1.as_str())?;
         if m.is_empty() {
             return Err("an Ollama model name is needed; run `ollama list` to see yours".into());
         }
         format!("ollama:{m}")
     } else {
-        let spec = ask("Model", &suggested)?;
+        let spec = text("Model id", "Model", &suggested)?;
         if split_spec(&spec).0 != split_spec(choice.spec).0 {
             return Err(format!("{spec} is not a {} model", choice.label));
         }
@@ -249,16 +293,16 @@ pub async fn run() -> Result<(), String> {
     }
 
     // 2. Voice.
-    println!("\n2) Push to talk: how should your voice become text?");
-    let mut voice: Vec<String> = stt::MODELS
-        .iter()
-        .filter(|m| m.spec != "whisper:tiny")
-        .map(|m| format!("Whisper on this Mac, {:<6} {}", m.spec.trim_start_matches("whisper:"), m.about))
-        .collect();
-    voice.push("OpenAI speech to text      audio goes to OpenAI, needs an OpenAI key".into());
-    voice.push("Off                        type tasks only".into());
-    let old_stt = old_str("stt");
+    println!();
+    header(2, "Voice", "Push to talk: how should your voice become text?");
     let local: Vec<&stt::LocalModel> = stt::MODELS.iter().filter(|m| m.spec != "whisper:tiny").collect();
+    let mut voice: Vec<(String, String)> = local
+        .iter()
+        .map(|m| (format!("Whisper {}", m.spec.trim_start_matches("whisper:")), format!("on this Mac · {}", m.about)))
+        .collect();
+    voice.push(("OpenAI".into(), "audio goes to OpenAI, needs an OpenAI key".into()));
+    voice.push(("Off".into(), "type tasks only".into()));
+    let old_stt = old_str("stt");
     let default = if old_stt.is_empty() {
         0
     } else if let Some(p) = local.iter().position(|m| m.spec == old_stt) {
@@ -270,11 +314,16 @@ pub async fn run() -> Result<(), String> {
     } else {
         0
     };
-    let v = pick("Voice", &voice, default)?;
+    let v = choose("Voice", &voice, default)?;
     let stt_spec = if v < local.len() {
         let m = local[v];
         if stt::installed(m) {
-            println!("  {} is already downloaded.", m.spec);
+            note(&format!("{} is already on this Mac", m.spec));
+        } else if fancy() {
+            ui::info("downloaded once; your voice never leaves this Mac");
+            let mut bar = ui::Bar::new(m.spec, m.bytes);
+            stt::install(m, move |p| bar.set(p)).await?;
+            ui::answered("Model file", &format!("{:.0} MB", m.bytes as f64 / 1e6), "downloaded and checked");
         } else {
             println!("  Downloading {} once ({:.0} MB). It stays on this Mac; voice never leaves it.", m.spec, m.bytes as f64 / 1e6);
             stt::install(m, stt::progress_printer(m)).await?;
@@ -291,13 +340,14 @@ pub async fn run() -> Result<(), String> {
         String::new()
     } else {
         loop {
-            let l = ask(
+            let l = text(
+                "Language",
                 "Language you speak (en, hi, es ... or auto to detect)",
                 &Some(old_str("stt_language")).filter(|s| !s.is_empty()).unwrap_or_else(|| "auto".into()),
             )?;
             match stt::normalize_language(&l) {
                 Ok(code) => break code,
-                Err(e) => println!("  {e}"),
+                Err(e) => note(&e),
             }
         }
     };
@@ -305,31 +355,67 @@ pub async fn run() -> Result<(), String> {
     // 3. Ask before risky steps.
     println!();
     let old_conf = old.get("confirmations").and_then(|v| v.as_bool()).unwrap_or(true);
-    let confirmations = yes("3) Ask you before risky actions like send, delete or buy?", old_conf)?;
+    let confirmations = if fancy() {
+        header(3, "Safety", "Ask you before risky actions like send, delete or buy?");
+        toggle("Asks first", "Ask first?", old_conf)?
+    } else {
+        toggle("Asks first", "3) Ask you before risky actions like send, delete or buy?", old_conf)?
+    };
 
     write_config(&path, &old, &provider, &stt_spec, &lang, confirmations)?;
-    println!("\nSaved {}.", stt::path_display(&path));
-    println!("Next: run `freefall` to start the brain, then open the Freefall app. It connects by itself.");
+    if fancy() {
+        let voice_line = match stt_spec.as_str() {
+            "off" => ui::dim("off, type tasks"),
+            s if s.starts_with("whisper:") => format!("{}  {}", ui::accent(s), ui::dim("on this Mac")),
+            s => ui::accent(s),
+        };
+        let mut rows = vec![("Model", ui::accent(&provider)), ("Voice", voice_line)];
+        if stt_spec != "off" {
+            rows.push(("Language", if lang.is_empty() { ui::dim("auto") } else { lang.clone() }));
+        }
+        rows.push(("Asks first", if confirmations { "yes".into() } else { ui::warn("no") }));
+        rows.push(("Settings", ui::dim(&stt::path_display(&path))));
+        ui::card(
+            "Freefall is set up",
+            &rows,
+            &[format!("Next: run {} and open the Freefall app.", ui::strong("freefall"))],
+        );
+    } else {
+        println!("\nSaved {}.", stt::path_display(&path));
+        println!("Next: run `freefall` to start the brain, then open the Freefall app. It connects by itself.");
+    }
     Ok(())
 }
 
 fn ensure_key(label: &str, env: &str) -> Result<(), String> {
     let have = std::env::var(env).ok().filter(|s| !s.is_empty()).is_some() || read_key(env).is_some();
-    if have && !yes(&format!("  A {label} key ({env}) is already saved. Replace it?"), false)? {
+    if have && !toggle("Key", &format!("A {label} key is already saved. Replace it?"), false)? {
         return Ok(());
     }
     loop {
-        let k = ask_secret(&format!("  Paste your {label} API key (hidden; Enter to skip)"))?;
+        let k = if fancy() {
+            ui::input("Key", &format!("{label} API key {}", ui::dim("(hidden, enter to skip)")), "", true)?
+        } else {
+            ask_secret(&format!("  Paste your {label} API key (hidden; Enter to skip)"))?
+        };
         if k.is_empty() {
-            println!("  Skipped. Tasks will say the key is missing until you run freefall setup again or set {env}.");
+            if fancy() {
+                ui::warning(&format!("No key yet. Tasks will say it is missing until you run freefall setup or set {env}."));
+            } else {
+                println!("  Skipped. Tasks will say the key is missing until you run freefall setup again or set {env}.");
+            }
             return Ok(());
         }
         match save_key(env, &k) {
             Ok(place) => {
-                println!("  Saved to {place}.");
+                if fancy() {
+                    ui::answered("Key", "saved", &format!("in {place}"));
+                } else {
+                    println!("  Saved to {place}.");
+                }
                 return Ok(());
             }
-            Err(e) => println!("  {e}"),
+            Err(e) => note(&e),
         }
     }
 }

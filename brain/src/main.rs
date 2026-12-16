@@ -109,7 +109,9 @@ fn cmd_default() -> Result<u8, String> {
         if !std::io::IsTerminal::is_terminal(&std::io::stdin()) {
             return Err(format!("no settings yet: run `freefall setup` first\n\n{USAGE}"));
         }
-        println!("No settings yet. Let's set Freefall up (takes a minute).\n");
+        if !freefall_brain::ui::fancy_out() {
+            println!("No settings yet. Let's set Freefall up (takes a minute).\n");
+        }
         runtime().block_on(freefall_brain::setup::run())?;
         println!();
     }
@@ -213,16 +215,49 @@ fn cmd_serve(args: &[String]) -> Result<u8, String> {
     stt::normalize_language(&cfg.stt_language)?;
     freefall_brain::setup::load_saved_keys(&cfg);
     let (host, port) = (cfg.host.clone(), cfg.port);
-    println!("freefall {VERSION} (Rust brain, {} {})", std::env::consts::OS, std::env::consts::ARCH);
+    // The start screen: styled rows in a terminal, plain lines when piped
+    // (the app and scripts read those).
+    let fancy = freefall_brain::ui::fancy_out() && std::env::var("FREEFALL_EXIT_WITH_APP").as_deref() != Ok("1");
+    use freefall_brain::ui;
+    if fancy {
+        println!(
+            "\n  {}  {}\n",
+            ui::accent(&ui::strong("f r e e f a l l")),
+            ui::dim(&format!("{VERSION} · Rust brain · {} {}", std::env::consts::OS, std::env::consts::ARCH))
+        );
+    } else {
+        println!("freefall {VERSION} (Rust brain, {} {})", std::env::consts::OS, std::env::consts::ARCH);
+    }
     if let Some(f) = &file {
-        println!("settings: {}", stt::path_display(f));
+        if fancy {
+            ui::status(true, "Settings", &ui::dim(&stt::path_display(f)), "");
+        } else {
+            println!("settings: {}", stt::path_display(f));
+        }
     }
     let decider_vendor = cfg.decider.split(':').next().unwrap_or("").to_string();
     if decider_vendor != "fake" && decider_vendor != "local" {
-        println!("note: safety checker {} is not in the Rust brain, using the offline 'local' checker", cfg.decider);
+        if !fancy {
+            println!("note: safety checker {} is not in the Rust brain, using the offline 'local' checker", cfg.decider);
+        }
         cfg.decider = "local".into();
     }
-    if !has_key(&cfg.provider) {
+    let key_ok = has_key(&cfg.provider);
+    if fancy {
+        if key_ok {
+            ui::status(true, "Model", &ui::accent(&cfg.provider), "");
+        } else {
+            let vendor = key_vendor(&cfg.provider).unwrap_or_default();
+            let env = KEY_ENVS.iter().find(|(k, _)| *k == vendor).map(|(_, e)| e[0]).unwrap_or("a key");
+            ui::status(false, "Model", &ui::accent(&cfg.provider), &format!("no {env} saved · run freefall setup"));
+        }
+        let note = if cfg.decider == "local" { "on-device checker" } else { "" };
+        if cfg.confirmations {
+            ui::status(true, "Safety", "asks before risky actions", note);
+        } else {
+            ui::status(false, "Safety", &ui::warn("does not ask before risky actions"), "freefall setup changes this");
+        }
+    } else if !key_ok {
         let vendor = key_vendor(&cfg.provider).unwrap_or_default();
         let env = KEY_ENVS.iter().find(|(k, _)| *k == vendor).map(|(_, e)| e[0]).unwrap_or("a key");
         println!(
@@ -233,15 +268,35 @@ fn cmd_serve(args: &[String]) -> Result<u8, String> {
     let mut download = None;
     match stt::local_model(&cfg.stt) {
         Some(m) if stt::installed(m) => {
-            println!("voice: push to talk with {} on this computer (audio never leaves it)", m.spec);
+            if fancy {
+                ui::status(true, "Voice", &ui::accent(m.spec), "push to talk · on this Mac");
+            } else {
+                println!("voice: push to talk with {} on this computer (audio never leaves it)", m.spec);
+            }
             stt::preload(&cfg.stt);
         }
         Some(m) => {
-            println!("voice: downloading {} once ({:.0} MB); push to talk works when it finishes", m.spec, m.bytes as f64 / 1e6);
+            if fancy {
+                ui::status(false, "Voice", &ui::accent(m.spec), &format!("downloading once, {:.0} MB", m.bytes as f64 / 1e6));
+            } else {
+                println!("voice: downloading {} once ({:.0} MB); push to talk works when it finishes", m.spec, m.bytes as f64 / 1e6);
+            }
             download = Some(m);
         }
-        None if cfg.stt == "off" || cfg.stt.is_empty() => println!("voice: off (type tasks; `freefall setup` turns it on)"),
-        None => println!("voice: push to talk with {}", cfg.stt),
+        None if cfg.stt == "off" || cfg.stt.is_empty() => {
+            if fancy {
+                ui::status(false, "Voice", &ui::dim("off"), "type tasks · freefall setup turns it on");
+            } else {
+                println!("voice: off (type tasks; `freefall setup` turns it on)")
+            }
+        }
+        None => {
+            if fancy {
+                ui::status(true, "Voice", &ui::accent(&cfg.stt), "push to talk");
+            } else {
+                println!("voice: push to talk with {}", cfg.stt)
+            }
+        }
     }
     if std::env::var("FREEFALL_EXIT_WITH_APP").as_deref() == Ok("1") {
         exit_with_app();
@@ -261,18 +316,37 @@ fn cmd_serve(args: &[String]) -> Result<u8, String> {
             }
             Err(e) => return Err(e.to_string()),
         };
-        println!(
-            "brain listening on ws://{host}:{port}/v1/session (provider={} decider={})",
-            cfg.provider, cfg.decider
-        );
-        println!("open the Freefall app now; it connects to this brain. Ctrl+C stops it.");
+        if fancy {
+            ui::status(true, "Listening", &ui::accent(&format!("ws://{host}:{port}")), "");
+            println!("\n  {}\n", ui::dim("Open the Freefall app; it connects by itself. Ctrl+C stops the brain."));
+        } else {
+            println!(
+                "brain listening on ws://{host}:{port}/v1/session (provider={} decider={})",
+                cfg.provider, cfg.decider
+            );
+            println!("open the Freefall app now; it connects to this brain. Ctrl+C stops it.");
+        }
         if let Some(m) = download {
             let spec = cfg.stt.clone();
             tokio::task::spawn_local(async move {
-                match stt::install(m, stt::progress_printer(m)).await {
+                let r = if fancy {
+                    let mut bar = ui::Bar::new(m.spec, m.bytes);
+                    stt::install(m, move |p| bar.set(p)).await
+                } else {
+                    stt::install(m, stt::progress_printer(m)).await
+                };
+                match r {
                     Ok(_) => {
-                        println!("voice: {} ready", m.spec);
+                        if fancy {
+                            ui::status(true, "Voice", &ui::accent(m.spec), "ready · push to talk");
+                        } else {
+                            println!("voice: {} ready", m.spec);
+                        }
                         stt::preload(&spec);
+                    }
+                    Err(e) if fancy => {
+                        print!("\r\x1b[2K");
+                        ui::status(false, "Voice", &ui::dim(m.spec), &e);
                     }
                     Err(e) => println!("\nvoice: {e}"),
                 }
