@@ -32,6 +32,42 @@ private struct SkyChip: View {
     }
 }
 
+/// Five dots and an arrow; a soft highlight runs along the dots toward the
+/// recipients. Still under Reduce Motion and in the PNG renderer.
+private struct FlowDots: View {
+    @Environment(\.accessibilityReduceMotion) var reduce
+    @Environment(\.onboardingStatic) var isStatic
+
+    var body: some View {
+        if reduce || isStatic {
+            row(time: nil)
+        } else {
+            TimelineView(.animation(minimumInterval: 1.0 / 30)) { ctx in
+                row(time: ctx.date.timeIntervalSinceReferenceDate)
+            }
+        }
+    }
+
+    func row(time: Double?) -> some View {
+        HStack(spacing: 6) {
+            ForEach(0..<5) { i in
+                Circle().fill(Color.white.opacity(level(i, time)))
+                    .frame(width: 5, height: 5)
+                    .scaleEffect(time == nil ? 1 : 0.85 + 0.35 * (level(i, time) - 0.45) / 0.55)
+            }
+            Image(systemName: "arrowtriangle.right.fill").font(.system(size: 12)).foregroundStyle(.white)
+        }
+    }
+
+    /// 0.9 at rest; with time, a pulse travels left to right every 1.4 s.
+    func level(_ i: Int, _ time: Double?) -> Double {
+        guard let time else { return 0.9 }
+        let phase = time.truncatingRemainder(dividingBy: 1.4) / 1.4 * 7 - 1
+        let d = abs(Double(i) - phase)
+        return 0.45 + 0.55 * max(0, 1 - d / 1.6)
+    }
+}
+
 /// A small app window on the sky.
 private struct MiniWindow<Content: View>: View {
     var width: CGFloat
@@ -85,10 +121,7 @@ struct ShareArt: View {
                     .background(Capsule().fill(paper)).overlay(Capsule().stroke(paperLine))
                     .offset(y: 64)
             }
-            HStack(spacing: 6) {
-                ForEach(0..<5) { _ in Circle().fill(Color.white.opacity(0.9)).frame(width: 5, height: 5) }
-                Image(systemName: "arrowtriangle.right.fill").font(.system(size: 12)).foregroundStyle(.white)
-            }
+            FlowDots()
             VStack(alignment: .leading, spacing: 8) {
                 if recipients.isEmpty {
                     SkyChip(text: "This Mac only", icon: "desktopcomputer", on: true)
@@ -105,9 +138,9 @@ struct PermissionsArt: View {
     let granted: [Bool]
     var body: some View {
         HStack(spacing: 26) {
-            tile("hand.tap.fill", "Act", granted[0])
-            tile("rectangle.dashed.badge.record", "See", granted[1])
-            tile("mic.fill", "Hear", granted[2])
+            tile("hand.tap.fill", "Act", granted[0]).obRise(0.02)
+            tile("rectangle.dashed.badge.record", "See", granted[1]).obRise(0.09)
+            tile("mic.fill", "Hear", granted[2]).obRise(0.16)
         }
         .environment(\.colorScheme, .light)
     }
@@ -120,6 +153,8 @@ struct PermissionsArt: View {
                 .overlay(alignment: .topTrailing) {
                     Image(systemName: on ? "checkmark.circle.fill" : "circle.dashed")
                         .font(.system(size: 20, weight: .bold))
+                        .contentTransition(.symbolEffect(.replace))
+                        .symbolEffect(.bounce, value: on)
                         .foregroundStyle(on ? Color(nsColor: NSColor(hex: 0x137A50)) : paperInk2)
                         .background(Circle().fill(paper))
                         .offset(x: 7, y: -7)

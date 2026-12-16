@@ -115,6 +115,63 @@ extension View {
     }
 }
 
+// MARK: - Motion
+
+/// Springs for the first-run window. Reduce Motion swaps every one of them
+/// for a short fade, and the PNG renderer (`onboardingStatic`) draws the
+/// resting state, so screenshots and contrast checks see the same pixels.
+enum OBMotion {
+    static let press = Animation.spring(response: 0.22, dampingFraction: 0.68)
+    static let hover = Animation.spring(response: 0.3, dampingFraction: 0.8)
+    static let select = Animation.spring(response: 0.36, dampingFraction: 0.78)
+    static let rise = Animation.spring(response: 0.55, dampingFraction: 0.86)
+    static let fade = Animation.easeOut(duration: 0.15)
+
+    static func pick(_ a: Animation, reduce: Bool) -> Animation { reduce ? fade : a }
+}
+
+/// Presses sink a little and spring back; hovering lifts a little.
+struct OBPressFeel: ViewModifier {
+    let pressed: Bool
+    var lift: CGFloat = 1.015
+    @State var hovering = false
+    @Environment(\.isEnabled) var enabled
+    @Environment(\.accessibilityReduceMotion) var reduce
+
+    func body(content: Content) -> some View {
+        let scale: CGFloat = reduce || !enabled ? 1 : (pressed ? 0.965 : (hovering ? lift : 1))
+        content
+            .scaleEffect(scale)
+            .animation(OBMotion.pick(pressed ? OBMotion.press : OBMotion.hover, reduce: reduce), value: pressed)
+            .animation(OBMotion.pick(OBMotion.hover, reduce: reduce), value: hovering)
+            .onHover { hovering = $0 }
+    }
+}
+
+/// Content that rises into place when its page appears. Static renders and
+/// Reduce Motion show it in place at once.
+struct OBRise: ViewModifier {
+    var delay: Double = 0
+    @State var shown = false
+    @Environment(\.accessibilityReduceMotion) var reduce
+    @Environment(\.onboardingStatic) var isStatic
+
+    func body(content: Content) -> some View {
+        let still = reduce || isStatic
+        content
+            .opacity(still || shown ? 1 : 0)
+            .offset(y: still || shown ? 0 : 12)
+            .onAppear {
+                guard !still else { return }
+                withAnimation(OBMotion.rise.delay(delay)) { shown = true }
+            }
+    }
+}
+
+extension View {
+    func obRise(_ delay: Double = 0) -> some View { modifier(OBRise(delay: delay)) }
+}
+
 // MARK: - Buttons
 
 struct OBPrimaryButton: ButtonStyle {
@@ -125,9 +182,13 @@ struct OBPrimaryButton: ButtonStyle {
             .foregroundStyle(OB.actionText)
             .padding(.horizontal, 20)
             .frame(minHeight: 38)
-            .background(RoundedRectangle(cornerRadius: 10).fill(OB.action))
-            .opacity(enabled ? (configuration.isPressed ? 0.85 : 1) : 0.45)
+            .background(
+                RoundedRectangle(cornerRadius: 10).fill(OB.action)
+                    .shadow(color: OB.action.opacity(enabled && !configuration.isPressed ? 0.28 : 0), radius: 8, y: 3)
+            )
+            .opacity(enabled ? (configuration.isPressed ? 0.9 : 1) : 0.45)
             .contentShape(RoundedRectangle(cornerRadius: 10))
+            .modifier(OBPressFeel(pressed: configuration.isPressed, lift: 1.025))
     }
 }
 
@@ -141,8 +202,9 @@ struct OBSecondaryButton: ButtonStyle {
             .frame(minHeight: 36)
             .background(RoundedRectangle(cornerRadius: 10).fill(OB.card))
             .overlay(RoundedRectangle(cornerRadius: 10).stroke(OB.line, lineWidth: 1))
-            .opacity(enabled ? (configuration.isPressed ? 0.75 : 1) : 0.45)
+            .opacity(enabled ? (configuration.isPressed ? 0.8 : 1) : 0.45)
             .contentShape(RoundedRectangle(cornerRadius: 10))
+            .modifier(OBPressFeel(pressed: configuration.isPressed))
     }
 }
 
@@ -157,6 +219,7 @@ struct OBTextButton: ButtonStyle {
             .padding(.vertical, 6).padding(.horizontal, 4)
             .opacity(enabled ? (configuration.isPressed ? 0.6 : 1) : 0.45)
             .contentShape(Rectangle())
+            .modifier(OBPressFeel(pressed: configuration.isPressed, lift: 1))
     }
 }
 
@@ -170,6 +233,8 @@ struct OBChoiceCard: View {
     let selected: Bool
     var enabled = true
     let action: () -> Void
+    @State var hovering = false
+    @Environment(\.accessibilityReduceMotion) var reduce
 
     var body: some View {
         Button(action: action) {
@@ -186,6 +251,7 @@ struct OBChoiceCard: View {
                         Label("Selected", systemImage: "checkmark.circle.fill")
                             .font(.system(.callout, weight: .semibold)).foregroundStyle(OB.accentText)
                             .labelStyle(.titleAndIcon)
+                            .transition(reduce ? .opacity : .scale(scale: 0.6, anchor: .trailing).combined(with: .opacity))
                     }
                 }
                 Text(line).font(.callout).foregroundStyle(OB.ink2).fixedSize(horizontal: false, vertical: true)
@@ -198,14 +264,26 @@ struct OBChoiceCard: View {
             .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
             .background(RoundedRectangle(cornerRadius: 14).fill(selected ? OB.cardOn : OB.card))
             .overlay(RoundedRectangle(cornerRadius: 14).stroke(selected ? OB.action : OB.line, lineWidth: selected ? 2.5 : 1))
+            .shadow(color: .black.opacity(hovering && enabled && !reduce ? 0.10 : 0), radius: 10, y: 4)
             .contentShape(RoundedRectangle(cornerRadius: 14))
             .opacity(enabled ? 1 : 0.6)
+            .offset(y: hovering && enabled && !reduce ? -2 : 0)
+            .animation(OBMotion.pick(OBMotion.select, reduce: reduce), value: selected)
+            .animation(OBMotion.pick(OBMotion.hover, reduce: reduce), value: hovering)
         }
-        .buttonStyle(.plain)
+        .buttonStyle(OBCardPress())
+        .onHover { hovering = $0 }
         .accessibilityElement(children: .ignore)
         .obControl(title, hint: [line, footnote].compactMap { $0 }.joined(separator: ". "),
                    value: selected ? "Selected" : "Not selected")
         .accessibilityAddTraits(selected ? [.isButton, .isSelected] : .isButton)
+    }
+}
+
+/// Plain look for a card; the press only sinks it a little.
+struct OBCardPress: ButtonStyle {
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label.modifier(OBPressFeel(pressed: configuration.isPressed, lift: 1))
     }
 }
 
@@ -215,24 +293,33 @@ struct OBSegments<V: Hashable>: View {
     let options: [(value: V, title: String)]
     @Binding var selection: V
     var enabled = true
+    @Namespace var pill
+    @Environment(\.accessibilityReduceMotion) var reduce
 
     var body: some View {
         HStack(spacing: 4) {
             ForEach(options.indices, id: \.self) { i in
                 let o = options[i]
                 let on = o.value == selection
-                Button { selection = o.value } label: {
+                Button {
+                    withAnimation(OBMotion.pick(OBMotion.select, reduce: reduce)) { selection = o.value }
+                } label: {
                     HStack(spacing: 5) {
                         if on { Image(systemName: "checkmark").font(.system(size: 10, weight: .bold)).accessibilityHidden(true) }
                         Text(o.title).font(.system(.callout, weight: on ? .semibold : .regular))
                     }
                     .foregroundStyle(on ? OB.actionText : OB.ink)
                     .padding(.horizontal, 12).frame(minHeight: 30)
-                    .background(Capsule().fill(on ? OB.action : OB.surface))
-                    .overlay(Capsule().stroke(on ? Color.clear : OB.line, lineWidth: 1))
+                    .background {
+                        ZStack {
+                            Capsule().fill(OB.surface)
+                            Capsule().stroke(OB.line, lineWidth: 1).opacity(on ? 0 : 1)
+                            if on { Capsule().fill(OB.action).matchedGeometryEffect(id: "on", in: pill) }
+                        }
+                    }
                     .contentShape(Capsule())
                 }
-                .buttonStyle(.plain)
+                .buttonStyle(OBCardPress())
                 .obControl("\(label): \(o.title)", hint: "Choose \(o.title) for \(label.lowercased())",
                            value: on ? "Selected" : "Not selected")
                 .accessibilityAddTraits(on ? [.isButton, .isSelected] : .isButton)
@@ -249,6 +336,7 @@ struct OBSwitch: View {
     var detail: String?
     @Binding var isOn: Bool
     var hint: String
+    @Environment(\.accessibilityReduceMotion) var reduce
 
     var body: some View {
         Button { isOn.toggle() } label: {
@@ -266,6 +354,7 @@ struct OBSwitch: View {
                     Circle().fill(.white).frame(width: 18, height: 18).padding(2)
                         .shadow(color: .black.opacity(0.2), radius: 1, y: 0.5)
                 }
+                .animation(OBMotion.pick(OBMotion.press, reduce: reduce), value: isOn)
             }
             .contentShape(Rectangle())
         }
@@ -284,12 +373,15 @@ struct OBStatusTag: View {
     var body: some View {
         HStack(spacing: 5) {
             Image(systemName: on ? "checkmark.circle.fill" : "circle").font(.system(size: 13, weight: .semibold))
+                .contentTransition(.symbolEffect(.replace))
             Text(on ? onText : offText).font(.system(.callout, weight: .semibold))
+                .contentTransition(.opacity)
         }
         .foregroundStyle(on ? OB.ok : OB.ink2)
         .padding(.horizontal, 10).frame(minHeight: 26)
         .background(Capsule().fill(OB.surface))
         .overlay(Capsule().stroke(on ? OB.ok : OB.line, lineWidth: 1))
+        .animation(OBMotion.select, value: on)
     }
 }
 

@@ -28,6 +28,9 @@ struct OnboardingView: View {
     @ViewState var guideTask: Task<Void, Never>?
     @ViewState var launchAtLogin = false
     @ViewState var launchNote: String?
+    /// Which way the last move went, so Back slides the other way.
+    @ViewState var forward = true
+    @Namespace var tabs
     @Environment(\.accessibilityReduceMotion) var reduceMotion
     @Environment(\.colorScheme) var scheme
     @Environment(\.onboardingStatic) var isStatic
@@ -61,9 +64,17 @@ struct OnboardingView: View {
     var body: some View {
         ZStack {
             OB.surface
-            stepPage
-                .id(flow.step)
-                .transition(pageTransition)
+            VStack(spacing: 0) {
+                // The step pills stay put; the current-step pill slides between them.
+                topBar.padding(.horizontal, 28).padding(.top, 22).padding(.bottom, 12)
+                ZStack {
+                    stepPage
+                        .id(flow.step)
+                        .transition(pageTransition)
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .clipped()
+            }
         }
         .frame(width: Self.size.width, height: Self.size.height)
         .ignoresSafeArea()
@@ -93,14 +104,18 @@ struct OnboardingView: View {
         if !state.onboarded { state.onboardingResumeStep = step.key }
     }
 
+    /// A short slide with a fade and a slight scale, not a full-width push:
+    /// the new page arrives from the side you are heading to.
     var pageTransition: AnyTransition {
-        reduceMotion ? .opacity
-            : .asymmetric(insertion: .move(edge: .trailing).combined(with: .opacity),
-                          removal: .move(edge: .leading).combined(with: .opacity))
+        if reduceMotion { return .opacity }
+        let dx: CGFloat = forward ? 56 : -56
+        return .asymmetric(
+            insertion: .offset(x: dx).combined(with: .opacity).combined(with: .scale(scale: 0.985)),
+            removal: .offset(x: -dx * 0.6).combined(with: .opacity).combined(with: .scale(scale: 0.985)))
     }
 
     var pageAnimation: Animation {
-        reduceMotion ? .easeOut(duration: 0.15) : .spring(response: 0.5, dampingFraction: 0.88)
+        reduceMotion ? .easeOut(duration: 0.15) : .spring(response: 0.48, dampingFraction: 0.9)
     }
 
     // MARK: - Moves
@@ -109,6 +124,7 @@ struct OnboardingView: View {
         var f = flow
         guard change(&f) else { return }
         if f.finished { complete(); return }
+        forward = f.step >= flow.step
         withAnimation(pageAnimation) { flow = f }
     }
 
@@ -166,14 +182,13 @@ struct OnboardingView: View {
 
     var stepPage: some View {
         VStack(spacing: 0) {
-            topBar.padding(.horizontal, 28).padding(.top, 22).padding(.bottom, 12)
             if heroHeight > 0 {
                 hero.frame(height: heroHeight).frame(maxWidth: .infinity).clipped().accessibilityHidden(true)
             }
             scrolling {
                 VStack(alignment: .leading, spacing: 0) {
-                    header
-                    stepBody.padding(.top, 14)
+                    header.obRise(0.04)
+                    stepBody.padding(.top, 14).obRise(0.12)
                 }
                 .padding(.horizontal, 40)
                 .padding(.top, 14)
@@ -226,7 +241,10 @@ struct OnboardingView: View {
         }
         .foregroundStyle(current ? OB.actionText : OB.ink2)
         .padding(.horizontal, 12).frame(minHeight: 28)
-        .background(Capsule().fill(current ? OB.action : Color.clear))
+        .background {
+            if current { Capsule().fill(OB.action).matchedGeometryEffect(id: "tab", in: tabs) }
+        }
+        .contentTransition(.opacity)
     }
 
     var progressLabel: String {

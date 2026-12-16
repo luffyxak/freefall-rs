@@ -193,11 +193,21 @@ struct PillContent: View {
                 ConfirmPill(summary: c.summary, remaining: c.remaining(at: time), total: c.total, hovering: c.hoverStart != nil,
                             onApprove: { model.answerConfirm(true) }, onCancel: { model.answerConfirm(false) })
                     .onHover { model.hoverConfirm($0) }
+                    .transition(Self.pop)
             } else if model.state != .idle && !model.labelText.isEmpty {
                 LabelPill(state: model.state, text: model.labelText, time: time, onStop: { model.onStop?() })
+                    .transition(Self.pop)
             }
         }
-        .animation(Theme.Motion.snappy, value: model.state)
+        .animation(Theme.Motion.pop, value: model.state)
+        .animation(Theme.Motion.pop, value: model.confirm != nil)
+    }
+
+    /// Pills grow out of the companion (top leading) with a fade; a plain
+    /// fade under Reduce Motion.
+    static var pop: AnyTransition {
+        Theme.Motion.reduce ? .opacity
+            : .scale(scale: 0.82, anchor: .topLeading).combined(with: .opacity).combined(with: .offset(y: -4))
     }
 }
 

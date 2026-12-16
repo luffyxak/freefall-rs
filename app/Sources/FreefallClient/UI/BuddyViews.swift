@@ -171,6 +171,8 @@ public struct LabelPill: View {
         .frame(height: 26)
         .floatingSurface(Capsule(), material: .ultraThinMaterial)
         .fixedSize()
+        // The capsule stretches to new words instead of jumping.
+        .animation(Theme.Motion.snappy, value: text)
         .accessibilityElement(children: .combine)
         .accessibilityLabel("Freefall, \(text)")
     }
