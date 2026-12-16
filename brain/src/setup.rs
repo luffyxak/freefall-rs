@@ -369,7 +369,8 @@ pub async fn run() -> Result<(), String> {
     let live_q = "Turn on Live mode (talk hands-free while Freefall watches)?";
     header(4, "Live", live_q);
     note("While Live is on, your microphone and screen stream to Google's Gemini Live model.");
-    note("It needs a Gemini key. Paid tier: about 2 to 3 US cents per minute while it is on.");
+    note("It needs a Gemini key from AI Studio. Live is free on a free key (Google may use what you");
+    note("send to improve its products); a paid key costs about 2 to 3 US cents a minute instead.");
     let live = toggle("Live", if fancy() { "Allow Live mode?" } else { "  Allow Live mode?" }, old_live)?;
     if live && vendor != "gemini" {
         ensure_key("Gemini", "GEMINI_API_KEY")?;

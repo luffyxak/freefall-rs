@@ -699,7 +699,8 @@ impl GeminiLive {
             self.control(&msg);
             if let Some(err) = msg.get("error") {
                 let st = err.get("status").or_else(|| err.get("code")).map(value_text).unwrap_or_else(|| "unknown".into());
-                return Err(self.scrub(&format!("Gemini Live setup error: {st}")));
+                let detail = err.get("message").map(value_text).unwrap_or_default();
+                return Err(plain_live_error(&self.scrub(&format!("Gemini Live setup error: {st} {detail}"))));
             }
             if msg.get("setupComplete").is_some() || msg.get("setup_complete").is_some() {
                 break;
@@ -710,6 +711,10 @@ impl GeminiLive {
     }
 
     fn closed_error(&self, f: Option<&tokio_tungstenite::tungstenite::protocol::CloseFrame>) -> String {
+        plain_live_error(&self.closed_raw(f))
+    }
+
+    fn closed_raw(&self, f: Option<&tokio_tungstenite::tungstenite::protocol::CloseFrame>) -> String {
         match f {
             Some(f) if !f.reason.trim().is_empty() => {
                 self.scrub(&format!("Gemini Live WebSocket closed (code={}, reason={})", u16::from(f.code), f.reason.trim()))
@@ -2005,6 +2010,25 @@ impl Small {
     }
 }
 
+/// Put the usual reasons Gemini Live refuses a key in plain words, keeping
+/// Google's own reason after them.
+pub fn plain_live_error(raw: &str) -> String {
+    let low = raw.to_ascii_lowercase();
+    let has = |words: &[&str]| words.iter().any(|w| low.contains(w));
+    let plain = if has(&["api key not valid", "api_key_invalid", "invalid api key"]) {
+        "Google refused your Gemini key. Check it in AI Studio, then add it again with `freefall setup`."
+    } else if has(&["resource_exhausted", "quota", "rate limit", "code=1011, reason=quota", "429"]) {
+        "Your Gemini key hit Live's limit (a free key allows 65,000 tokens a minute). Wait a minute and try again."
+    } else if has(&["billing", "failed_precondition", "permission_denied", "not available in your", "not supported", "not found for api version", "not_found"]) {
+        "Google won't run Gemini Live for this key. Live is free on a free AI Studio key, so check that the key is from AI Studio and that Live works in your country."
+    } else if has(&["unavailable", "high demand", "overloaded"]) {
+        "Gemini Live is busy right now. Try again in a minute."
+    } else {
+        return raw.to_string();
+    };
+    format!("{plain} ({})", take(raw, 160))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2019,6 +2043,17 @@ mod tests {
             json!({"role": "AXButton", "title": "Jev result 2", "id": "result-2", "x": 907, "y": 632, "w": 90, "h": 16}),
             json!({"role": "AXButton", "title": "Jev result 3", "id": "result-3", "x": 907, "y": 652, "w": 90, "h": 16}),
         ]
+    }
+
+    #[test]
+    fn live_errors_in_plain_words() {
+        let e = plain_live_error("Gemini Live WebSocket closed (code=1011, reason=You exceeded your current quota)");
+        assert!(e.starts_with("Your Gemini key hit Live's limit"), "{e}");
+        let e = plain_live_error("Gemini Live WebSocket closed (code=1007, reason=API key not valid. Please pass a valid API key.)");
+        assert!(e.starts_with("Google refused your Gemini key"), "{e}");
+        let e = plain_live_error("Gemini Live setup error: FAILED_PRECONDITION User location is not supported for the API use.");
+        assert!(e.starts_with("Google won't run Gemini Live"), "{e}");
+        assert_eq!(plain_live_error("Gemini Live WebSocket closed (code=1000)"), "Gemini Live WebSocket closed (code=1000)");
     }
 
     #[test]

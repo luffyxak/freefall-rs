@@ -107,6 +107,28 @@ const ROUTED: &[(&str, &str)] = &[
     ("gemini-4-argon", "gemini-4-carbon"),
 ];
 
+/// Wait before trying an overloaded Gemini model again.
+const BUSY_WAIT: Duration = Duration::from_millis(1200);
+/// How long a stand-in model keeps answering after the main one was busy.
+const BUSY_HOLD: Duration = Duration::from_secs(180);
+
+/// Google says the model is overloaded or out of quota: try again elsewhere.
+fn overloaded(r: &Result<(), String>) -> bool {
+    matches!(r, Err(e) if ["HTTP 429 ", "HTTP 500 ", "HTTP 503 ", "HTTP 504 "].iter().any(|p| e.starts_with(p)))
+}
+
+/// Lighter Gemini models to stand in for a busy one, lightest first. Each
+/// model has its own quota, also on a free key.
+pub fn gemini_fallbacks(model: &str) -> Vec<&'static str> {
+    let bare = model.trim_start_matches("models/");
+    let routed = ROUTED.iter().find(|(old, _)| *old == bare).map(|(_, new)| *new).unwrap_or(bare);
+    ["gemini-3.5-flash-lite", "gemini-3.6-flash", "gemini-3.1-flash-lite"]
+        .into_iter()
+        .filter(|m| *m != bare && *m != routed)
+        .take(2)
+        .collect()
+}
+
 /// Lowest-latency thinking setting for a control loop (upstream
 /// providers/gemini.py `default_thinking`). Gemini 2.x Flash takes
 /// `thinkingBudget: 0`; 3.x Flash (except 3.8) `thinkingLevel: minimal`;
@@ -166,7 +188,7 @@ pub enum Event {
 pub enum Kind {
     Fake { scripts: Vec<String>, chunk: usize, delay: Duration, first_token: Duration, calls: Cell<usize> },
     OpenAI { key: Option<String>, base: String },
-    Gemini { key: Option<String>, base: String, thinking: RefCell<Option<Value>> },
+    Gemini { key: Option<String>, base: String, thinking: RefCell<Option<Value>>, busy: RefCell<Option<(String, std::time::Instant)>> },
     Anthropic { key: Option<String>, base: String },
 }
 
@@ -214,7 +236,7 @@ impl Provider {
                 let kv = if matches!(vendor.as_str(), "ollama" | "lmstudio" | "vllm") { "openai-compatible" } else { &vendor };
                 Kind::OpenAI { key: api_key(kv), base: base_url(&vendor) }
             }
-            "gemini" => Kind::Gemini { key: api_key("gemini"), base: base_url("gemini"), thinking: RefCell::new(default_thinking(&model)) },
+            "gemini" => Kind::Gemini { key: api_key("gemini"), base: base_url("gemini"), thinking: RefCell::new(default_thinking(&model)), busy: RefCell::new(None) },
             "anthropic" => Kind::Anthropic { key: api_key("anthropic"), base: base_url("anthropic") },
             "chatgpt" | "codex" => {
                 return Err("provider 'chatgpt' is not available in this build (the Rust brain has no Codex CLI bridge yet)".into());
@@ -246,6 +268,73 @@ impl Provider {
             }
         });
         rx
+    }
+
+    /// One Gemini request on `model` with `think` (or none); a model that
+    /// rejects the thinking setting with HTTP 400 gets one try without it.
+    async fn gemini_once(
+        &self,
+        model: &str,
+        payload: &Value,
+        think: Option<Value>,
+        key: &Option<String>,
+        base: &str,
+        tx: &mpsc::UnboundedSender<Event>,
+    ) -> Result<(), String> {
+        let mut payload = payload.clone();
+        if let Some(t) = &think {
+            payload["generationConfig"]["thinkingConfig"] = t.clone();
+        }
+        let r = sse(gemini_post(base, model, key, &payload), tx, gemini_event).await;
+        match r {
+            Err(e) if think.is_some() && e.starts_with("HTTP 400 from ") => {
+                payload["generationConfig"].as_object_mut().map(|g| g.remove("thinkingConfig"));
+                sse(gemini_post(base, model, key, &payload), tx, gemini_event).await
+            }
+            r => r,
+        }
+    }
+
+    /// A request on the configured model. Like upstream: a model that rejects
+    /// the thinking setting fails with HTTP 400 before any output; a budget it
+    /// does not take gets the level form, then none, and what works is kept
+    /// for this provider.
+    async fn gemini_main(
+        &self,
+        payload: &Value,
+        thinking: &RefCell<Option<Value>>,
+        key: &Option<String>,
+        base: &str,
+        tx: &mpsc::UnboundedSender<Event>,
+    ) -> Result<(), String> {
+        let think = thinking.borrow().clone();
+        let mut payload = payload.clone();
+        if let Some(t) = &think {
+            payload["generationConfig"]["thinkingConfig"] = t.clone();
+        }
+        let model = self.model.as_str();
+        let mut first = sse(gemini_post(base, model, key, &payload), tx, gemini_event).await;
+        if think.as_ref().is_some_and(|t| t.get("thinkingBudget").is_some())
+            && matches!(&first, Err(e) if e.starts_with("HTTP 400 from "))
+        {
+            let level = json!({"thinkingLevel": "minimal"});
+            payload["generationConfig"]["thinkingConfig"] = level.clone();
+            first = sse(gemini_post(base, model, key, &payload), tx, gemini_event).await;
+            if first.is_ok() {
+                *thinking.borrow_mut() = Some(level);
+            }
+        }
+        match first {
+            Err(e) if think.is_some() && e.starts_with("HTTP 400 from ") => {
+                payload["generationConfig"].as_object_mut().map(|g| g.remove("thinkingConfig"));
+                let r = sse(gemini_post(base, model, key, &payload), tx, gemini_event).await;
+                if r.is_ok() {
+                    *thinking.borrow_mut() = None;
+                }
+                r
+            }
+            r => r,
+        }
     }
 
     async fn run(&self, messages: Vec<Msg>, images: Vec<FrameRef>, max_tokens: u32, tx: &mpsc::UnboundedSender<Event>) -> Result<(), String> {
@@ -315,7 +404,7 @@ impl Provider {
                 })
                 .await
             }
-            Kind::Gemini { key, base, thinking } => {
+            Kind::Gemini { key, base, thinking, busy } => {
                 let system: Vec<&str> = messages.iter().filter(|m| m.role == "system").map(|m| m.content.as_str()).collect();
                 let mut contents: Vec<Value> = messages
                     .iter()
@@ -335,62 +424,43 @@ impl Provider {
                 if !system.is_empty() {
                     payload["systemInstruction"] = json!({"parts": [{"text": system.join("\n\n")}]});
                 }
-                let think = thinking.borrow().clone();
-                if let Some(t) = &think {
-                    payload["generationConfig"]["thinkingConfig"] = t.clone();
-                }
-                let url = format!("{base}/models/{}:streamGenerateContent?alt=sse", self.model);
-                let build = |payload: &Value| {
-                    let mut req = client().post(&url).json(payload);
-                    if let Some(k) = key {
-                        req = req.header("x-goog-api-key", k);
-                    }
-                    req
-                };
-                let on = |ev: &Value| {
-                    if let Some(err) = ev.get("error") {
-                        let msg = err.get("message").and_then(Value::as_str).unwrap_or("error");
-                        return Err(format!("gemini error: {}", crate::util::take(msg, 200)));
-                    }
-                    let mut s = String::new();
-                    for c in ev.get("candidates").and_then(Value::as_array).into_iter().flatten() {
-                        for p in c.pointer("/content/parts").and_then(Value::as_array).into_iter().flatten() {
-                            if p.get("thought") == Some(&Value::Bool(true)) {
-                                continue;
-                            }
-                            if let Some(t) = p.get("text").and_then(Value::as_str) {
-                                s += t;
-                            }
-                        }
-                    }
-                    Ok(s)
-                };
-                // Like upstream: a model that rejects the thinking setting fails
-                // with HTTP 400 before any output; retry once without it and keep
-                // it off for this provider.
-                // A budget the model does not take gets the level form first.
-                let mut first = sse(build(&payload), tx, on).await;
-                if think.as_ref().is_some_and(|t| t.get("thinkingBudget").is_some())
-                    && matches!(&first, Err(e) if e.starts_with("HTTP 400 from "))
-                {
-                    let level = json!({"thinkingLevel": "minimal"});
-                    payload["generationConfig"]["thinkingConfig"] = level.clone();
-                    first = sse(build(&payload), tx, on).await;
-                    if first.is_ok() {
-                        *thinking.borrow_mut() = Some(level);
+                // A model that Google reports as overloaded (503) or out of quota
+                // (429) fails before any output, so another try is safe: one more
+                // on the same model after a short wait, then lighter models. A
+                // model that stood in keeps standing in for a few minutes.
+                let main = self.model.as_str();
+                if let Some(m) = busy.borrow().as_ref().filter(|(_, until)| std::time::Instant::now() < *until).map(|(m, _)| m.clone()) {
+                    let r = self.gemini_once(&m, &payload, default_thinking(&m), key, base, tx).await;
+                    if !overloaded(&r) {
+                        return r;
                     }
                 }
-                match first {
-                    Err(e) if think.is_some() && e.starts_with("HTTP 400 from ") => {
-                        payload["generationConfig"].as_object_mut().map(|g| g.remove("thinkingConfig"));
-                        let r = sse(build(&payload), tx, on).await;
-                        if r.is_ok() {
-                            *thinking.borrow_mut() = None;
-                        }
-                        r
-                    }
-                    r => r,
+                *busy.borrow_mut() = None;
+                let mut r = self.gemini_main(&payload, thinking, key, base, tx).await;
+                if overloaded(&r) {
+                    tokio::time::sleep(BUSY_WAIT).await;
+                    r = self.gemini_main(&payload, thinking, key, base, tx).await;
                 }
+                if !overloaded(&r) {
+                    return r;
+                }
+                let why = r.as_ref().err().map(|e| e.split(' ').take(2).collect::<Vec<_>>().join(" ")).unwrap_or_default();
+                for m in gemini_fallbacks(main) {
+                    eprintln!("gemini: {main} is busy ({why}), trying {m}");
+                    let alt = self.gemini_once(m, &payload, default_thinking(m), key, base, tx).await;
+                    if alt.is_ok() {
+                        eprintln!("gemini: using {m} for the next {} minutes", BUSY_HOLD.as_secs() / 60);
+                        *busy.borrow_mut() = Some((m.to_string(), std::time::Instant::now() + BUSY_HOLD));
+                        return alt;
+                    }
+                    if !overloaded(&alt) {
+                        return alt;
+                    }
+                }
+                Err(format!(
+                    "Gemini is overloaded right now ({why}) and so were {}. Try again in a minute.",
+                    gemini_fallbacks(main).join(" and ")
+                ))
             }
             Kind::Anthropic { key, base } => {
                 let system: Vec<&str> = messages.iter().filter(|m| m.role == "system").map(|m| m.content.as_str()).collect();
@@ -430,6 +500,33 @@ impl Provider {
             }
         }
     }
+}
+
+fn gemini_post(base: &str, model: &str, key: &Option<String>, payload: &Value) -> reqwest::RequestBuilder {
+    let mut req = client().post(format!("{base}/models/{model}:streamGenerateContent?alt=sse")).json(payload);
+    if let Some(k) = key {
+        req = req.header("x-goog-api-key", k);
+    }
+    req
+}
+
+fn gemini_event(ev: &Value) -> Result<String, String> {
+    if let Some(err) = ev.get("error") {
+        let msg = err.get("message").and_then(Value::as_str).unwrap_or("error");
+        return Err(format!("gemini error: {}", crate::util::take(msg, 200)));
+    }
+    let mut s = String::new();
+    for c in ev.get("candidates").and_then(Value::as_array).into_iter().flatten() {
+        for p in c.pointer("/content/parts").and_then(Value::as_array).into_iter().flatten() {
+            if p.get("thought") == Some(&Value::Bool(true)) {
+                continue;
+            }
+            if let Some(t) = p.get("text").and_then(Value::as_str) {
+                s += t;
+            }
+        }
+    }
+    Ok(s)
 }
 
 fn b64(f: &FrameRef) -> String {
@@ -562,7 +659,11 @@ mod tests {
                 }
                 seen.set(seen.get() + 1);
                 let body = String::from_utf8_lossy(&buf).to_string();
-                let resp = if body.contains(reject) {
+                let busy = reject.strip_prefix("503 ").filter(|m| body.lines().next().unwrap_or("").contains(m));
+                let resp = if busy.is_some() {
+                    let e = r#"{"error":{"code":503,"message":"This model is currently experiencing high demand.","status":"UNAVAILABLE"}}"#;
+                    format!("HTTP/1.1 503 Service Unavailable\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{e}", e.len())
+                } else if !reject.starts_with("503 ") && body.contains(reject) {
                     "HTTP/1.1 400 Bad Request\r\ncontent-length: 2\r\nconnection: close\r\n\r\n{}".to_string()
                 } else {
                     let ev = "data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"ok\"}]}}]}\n\n";
@@ -585,7 +686,7 @@ mod tests {
                     vendor: "gemini".into(),
                     model: "gemini-2.5-flash-lite".into(),
                     name: "gemini:gemini-2.5-flash-lite".into(),
-                    kind: Kind::Gemini { key: None, base, thinking: RefCell::new(default_thinking("gemini-2.5-flash-lite")) },
+                    kind: Kind::Gemini { key: None, base, thinking: RefCell::new(default_thinking("gemini-2.5-flash-lite")), busy: RefCell::new(None) },
                 });
                 for round in 0..2 {
                     let mut rx = p.stream(vec![Msg { role: "user", content: "hi".into() }], vec![], 64);
@@ -618,7 +719,7 @@ mod tests {
                     vendor: "gemini".into(),
                     model: "gemini-2.5-flash-lite".into(),
                     name: "gemini:gemini-2.5-flash-lite".into(),
-                    kind: Kind::Gemini { key: None, base, thinking: RefCell::new(default_thinking("gemini-2.5-flash-lite")) },
+                    kind: Kind::Gemini { key: None, base, thinking: RefCell::new(default_thinking("gemini-2.5-flash-lite")), busy: RefCell::new(None) },
                 });
                 let mut rx = p.stream(vec![Msg { role: "user", content: "hi".into() }], vec![], 64);
                 let mut out = String::new();
@@ -631,6 +732,50 @@ mod tests {
                 assert_eq!(seen.get(), 2);
                 let Kind::Gemini { thinking, .. } = &p.kind else { unreachable!() };
                 assert_eq!(*thinking.borrow(), Some(json!({"thinkingLevel": "minimal"})));
+            })
+            .await;
+    }
+
+    #[test]
+    fn busy_models_fall_back_to_lighter_ones() {
+        assert_eq!(gemini_fallbacks("gemini-3.5-flash"), ["gemini-3.5-flash-lite", "gemini-3.1-flash-lite"]);
+        assert_eq!(gemini_fallbacks("gemini-2.5-flash"), ["gemini-3.6-flash", "gemini-3.1-flash-lite"]);
+        assert_eq!(gemini_fallbacks("gemini-3.5-flash-lite"), ["gemini-3.6-flash", "gemini-3.1-flash-lite"]);
+        assert!(overloaded(&Err("HTTP 503 from x: busy".into())));
+        assert!(overloaded(&Err("HTTP 429 from x: quota".into())));
+        assert!(!overloaded(&Err("HTTP 400 from x: bad".into())));
+        assert!(!overloaded(&Ok(())));
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn gemini_busy_model_retries_then_stands_in() {
+        tokio::task::LocalSet::new()
+            .run_until(async {
+                let seen = Rc::new(Cell::new(0));
+                let base = fake_gemini(seen.clone(), "503 /models/gemini-3.5-flash:").await;
+                let p = Rc::new(Provider {
+                    vendor: "gemini".into(),
+                    model: "gemini-3.5-flash".into(),
+                    name: "gemini:gemini-3.5-flash".into(),
+                    kind: Kind::Gemini { key: None, base, thinking: RefCell::new(default_thinking("gemini-3.5-flash")), busy: RefCell::new(None) },
+                });
+                for round in 0..2 {
+                    let mut rx = p.stream(vec![Msg { role: "user", content: "hi".into() }], vec![], 64);
+                    let mut out = String::new();
+                    while let Some(ev) = rx.recv().await {
+                        match ev {
+                            Event::Text(t) => out += &t,
+                            Event::Error(e) => panic!("round {round}: {e}"),
+                            Event::Headers => {}
+                        }
+                    }
+                    assert_eq!(out, "ok");
+                }
+                // Busy, busy again after the wait, then the stand-in answers;
+                // the next call goes straight to the stand-in.
+                assert_eq!(seen.get(), 4);
+                let Kind::Gemini { busy, .. } = &p.kind else { unreachable!() };
+                assert_eq!(busy.borrow().as_ref().map(|(m, _)| m.as_str()), Some("gemini-3.5-flash-lite"));
             })
             .await;
     }

@@ -1,7 +1,7 @@
 [package]
 name = "freefall-brain"
 description = "Freefall's brain in Rust: the planner loop, safety gate, command parser and the v1 WebSocket server the Freefall apps talk to"
-version = "0.4.0"
+version = "0.4.1"
 edition = "2024"
 rust-version = "1.85"
 license = "MIT"
