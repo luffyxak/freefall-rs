@@ -449,6 +449,17 @@ final class AppState: ObservableObject {
     /// The voice is set to stay on this Mac: the Whisper server or a speech
     /// model downloaded in Settings > Voice. Live, which streams the mic, stays off.
     var voiceKeptLocal: Bool { voiceLocal || !speechModel.isEmpty }
+
+    /// Live is refused while the voice stays on this Mac: always when the
+    /// "Voice stays on this Mac" switch is on. Otherwise a connected brain's
+    /// own report wins over the app's speech model: the Rust brain runs its
+    /// own Whisper and reports voice_local = false once Live is allowed in
+    /// `freefall setup` (it still refuses Live itself otherwise).
+    var liveBlockedByLocalVoice: Bool {
+        if voiceLocal { return true }
+        if let reported = brainReportsVoiceLocal { return reported }
+        return voiceKeptLocal
+    }
     var brainArguments: [String] { BrainLaunch.Voice(local: voiceLocal, language: voiceLanguage, model: speechModel).serveArguments }
 
     /// What the connected brain says about its speech-to-text
@@ -752,7 +763,7 @@ final class AppState: ObservableObject {
                 self.notify(.reconnected, state: .done)
             }
             // A reconnect keeps Live on, unless the voice now stays on this Mac.
-            if self.live && !self.voiceKeptLocal && !self.voiceStaysLocal {
+            if self.live && !self.liveBlockedByLocalVoice {
                 s.startLive(provider: LiveProviders.forApp(self.liveProvider))
             } else if self.live {
                 self.endLive(notify: false)
@@ -882,7 +893,7 @@ final class AppState: ObservableObject {
         if !on { wantsLive = false; endLive(notify: true); return }
         // Live streams the mic to its model: refused while the voice stays on
         // this Mac (the brain refuses it too), before asking for any consent.
-        if voiceKeptLocal || voiceStaysLocal {
+        if liveBlockedByLocalVoice {
             wantsLive = false
             overlay.model.showError("Voice stays on this Mac: Live is off")
             return

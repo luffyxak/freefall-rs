@@ -285,6 +285,28 @@ pub struct Session {
     request_pointer: Cell<Option<(f64, f64)>>,
     last_jpeg: RefCell<Option<(Rc<Vec<u8>>, i64, i64)>>,
     out: Option<mpsc::UnboundedSender<Message>>,
+    /// The running Live mode agent.
+    pub live: RefCell<Option<Rc<crate::live::Agent>>>,
+    /// A Live `act` or `draw` batch holds the acting turn (live_turn); idle()
+    /// watches it as well as `job`. acting_owner is the Live tool task that
+    /// holds it, so its own live_act calls go through.
+    acting: Cell<bool>,
+    acting_owner: Cell<Option<tokio::task::Id>>,
+    media_seq: Cell<u32>,
+}
+
+/// The acting turn, held by a Live batch until dropped.
+pub struct TurnGuard<'a> {
+    s: &'a Session,
+    owns: bool,
+}
+impl Drop for TurnGuard<'_> {
+    fn drop(&mut self) {
+        if self.owns {
+            self.s.acting.set(false);
+            self.s.acting_owner.set(None);
+        }
+    }
 }
 
 struct PendingGuard<'a> {
@@ -348,6 +370,10 @@ impl Session {
             request_pointer: Cell::new(None),
             last_jpeg: RefCell::new(None),
             out,
+            live: RefCell::new(None),
+            acting: Cell::new(false),
+            acting_owner: Cell::new(None),
+            media_seq: Cell::new(0),
         })
     }
 
@@ -497,7 +523,7 @@ impl Session {
             "brain": "freefall/0.2",
             "provider": self.cfg.provider,
             "decider": self.cfg.decider,
-            "voice_local": voice_stays_local(&self.cfg.stt),
+            "voice_local": voice_stays_local(&self.cfg.stt) && !self.cfg.live,
         });
         if self.capabilities.borrow().contains("routines") {
             created["routines"] = json!(true);
@@ -520,6 +546,13 @@ impl Session {
         }
         let payload = &msg[HEADER_LEN..];
         if kind == 2 {
+            if let Some(live) = self.live.borrow().as_ref() {
+                if payload.len() % 2 == 1 {
+                    return bad("invalid PCM16");
+                }
+                live.feed_audio(payload);
+                return Ok(());
+            }
             if payload.len() % 2 == 1 {
                 self.audio.borrow_mut().clear();
                 return bad("invalid PCM16");
@@ -689,6 +722,9 @@ impl Session {
             }
             "computer.input.nack" => {
                 self.stop(true).await;
+                if d.get("scope").and_then(Value::as_str) == Some("escape") {
+                    self.live_stop(true, false).await; // Esc twice ends the live session too
+                }
             }
             "routines.set" => {
                 if !self.capabilities.borrow().contains("routines") {
@@ -710,12 +746,15 @@ impl Session {
             }
             "draw.event" => self.draw_event(&d)?,
             "live.start" => {
-                self.emit(
-                    "live.state",
-                    json!({"on": false, "provider": d.get("provider").cloned().unwrap_or(Value::Null), "error": "Live mode is not in the Rust brain yet"}),
-                );
+                let provider = match d.get("provider") {
+                    None | Some(Value::Null) => None,
+                    Some(Value::String(p)) => Some(p.clone()),
+                    Some(_) => return bad("invalid live provider"),
+                };
+                // A failed start already told the client why in live.state.
+                self.live_start(provider, d.get("speak") == Some(&Value::Bool(true))).await?;
             }
-            "live.stop" => {}
+            "live.stop" => self.live_stop(true, false).await,
             "ax.result" => {
                 let id = get("query_id")?.as_str().ok_or("invalid query_id")?.to_string();
                 self.resolve(&id, Value::Object(d.clone()));
@@ -842,8 +881,13 @@ impl Session {
         self.job.borrow().as_ref().is_some_and(|h| !h.is_finished())
     }
 
+    /// A task, an instant command, a Live batch or a stop holds the one acting turn.
+    pub fn turn_busy(&self) -> bool {
+        self.stopping.get() || self.acting.get() || self.job_running()
+    }
+
     fn idle(&self) -> R<()> {
-        if self.stopping.get() || self.job_running() {
+        if self.turn_busy() {
             return bad("busy, stop the active task first");
         }
         Ok(())
@@ -1263,6 +1307,9 @@ impl Session {
     // ---------------------------------------------------------- stop/close
     pub async fn stop(&self, notify: bool) {
         self.stopping.set(true);
+        // Live act/draw/delegate tools, not the one calling stop (the Live
+        // `task stop` tool runs this and must finish it).
+        let live_tools = self.live.borrow().as_ref().map(|a| a.cancel_tools()).unwrap_or_default();
         self.audio.borrow_mut().clear();
         self.audio_overflow.set(false);
         self.fresh_after.set(Some(self.clock.now()));
@@ -1286,6 +1333,12 @@ impl Session {
                 }
             }
         }
+        for _ in 0..400 {
+            if live_tools.iter().all(|h| h.is_finished()) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
         *self.planning.borrow_mut() = None;
         if let Some(c) = self.current.take() {
             self.stopped.borrow_mut().insert(c);
@@ -1299,7 +1352,120 @@ impl Session {
     }
 
     pub async fn close(&self) {
+        self.live_stop(false, false).await;
         self.stop(false).await;
+    }
+
+    // ------------------------------------------------------------- live mode
+    pub fn has_capability(&self, name: &str) -> bool {
+        self.capabilities.borrow().contains(name)
+    }
+
+    /// A binary media frame to the client (kind 3: the live model's voice).
+    pub fn emit_media(&self, kind: u8, payload: &[u8]) {
+        let Some(out) = &self.out else { return };
+        let seq = self.media_seq.get().wrapping_add(1);
+        self.media_seq.set(seq);
+        let mut b = Vec::with_capacity(HEADER_LEN + payload.len());
+        b.push(kind);
+        b.extend_from_slice(&self.clock.now().to_be_bytes());
+        b.extend_from_slice(&seq.to_be_bytes());
+        b.extend_from_slice(payload);
+        let _ = out.send(Message::binary(b));
+    }
+
+    pub async fn live_start(self: &Rc<Self>, provider: Option<String>, speak: bool) -> R<()> {
+        if self.live.borrow().is_some() {
+            return Ok(());
+        }
+        let spec = provider.unwrap_or_else(|| self.cfg.live_provider.clone());
+        let vendor = crate::provider::split_spec(&spec).0;
+        if voice_stays_local(&self.cfg.stt) && !self.cfg.live && vendor != "fake" {
+            // Live streams the microphone to its model; local speech to text
+            // rules that out unless Live was turned on in `freefall setup`.
+            self.emit(
+                "live.state",
+                json!({"on": false, "provider": spec, "error": "Voice stays on this Mac is on: Live mode would stream your voice to its model. Turn on Live in `freefall setup` to allow it."}),
+            );
+            return bad("live mode is off while voice stays on this Mac");
+        }
+        let agent = match crate::live::Agent::start(self.clone(), &spec, speak).await {
+            Ok(a) => a,
+            Err((name, why)) => {
+                let reason: String = crate::provider::redact(&why).split_whitespace().collect::<Vec<_>>().join(" ");
+                let reason = take(&reason, 300).to_string();
+                log(&format!("Live startup failed: {reason}"));
+                self.emit("live.state", json!({"on": false, "provider": crate::provider::redact(&name), "error": reason}));
+                return Ok(());
+            }
+        };
+        if self.live.borrow().is_some() {
+            agent.close().await;
+            return Ok(());
+        }
+        let name = agent.backend.name();
+        let fps = agent.backend.max_fps();
+        *self.live.borrow_mut() = Some(agent);
+        self.audio.borrow_mut().clear();
+        self.audio_overflow.set(false);
+        self.emit("live.state", json!({"on": true, "provider": name, "fps": fps, "audio_rate": 24000}));
+        log(&format!("live: {name} on"));
+        // Listening tells clients to drop pending commands and release held input.
+        if !self.turn_busy() {
+            self.label("Listening");
+        }
+        Ok(())
+    }
+
+    pub async fn live_stop(&self, notify: bool, disconnected: bool) {
+        let agent = self.live.borrow_mut().take();
+        let Some(agent) = agent else { return };
+        agent.close().await;
+        // A replacement may have started while the old backend was closing.
+        if notify && self.live.borrow().is_none() {
+            let mut d = json!({"on": false, "provider": agent.backend.name()});
+            if disconnected {
+                d["error"] = json!("live session closed");
+            }
+            self.emit("live.state", d);
+        }
+    }
+
+    /// Hold the one acting turn for a whole Live batch. None when the turn is
+    /// taken (a planner task, an instant command, another Live batch, or a
+    /// stop in progress). The task that holds it may take it again.
+    pub fn live_turn(&self) -> Option<TurnGuard<'_>> {
+        let me = tokio::task::try_id();
+        if self.acting.get() && self.acting_owner.get() == me {
+            return Some(TurnGuard { s: self, owns: false });
+        }
+        if self.turn_busy() {
+            return None;
+        }
+        self.acting.set(true);
+        self.acting_owner.set(me);
+        Some(TurnGuard { s: self, owns: true })
+    }
+
+    /// Live tool `act`/`draw`: the same path as MCP act (safety gate, modes).
+    /// Err is an exception text ("ValueError: ...").
+    pub async fn live_act(self: &Rc<Self>, lines: &[String], scripted_backend: bool) -> Result<Vec<String>, String> {
+        let Some(_turn) = self.live_turn() else {
+            return Ok(vec!["busy: another action is running (task stop to cancel it)".into()]);
+        };
+        let mode = self.mode();
+        self.validate_mode(&mode).map_err(|e| format!("ValueError: {e}"))?;
+        if scripted_backend && !self.scripted_ok(&mode) {
+            return Ok(vec![format!("denied: {DRY_RUN_ONLY}")]);
+        }
+        self.fresh().await.map_err(|e| format!("ValueError: {}", e.message()))?;
+        let b = self.brain(None, None, false, true).map_err(|e| format!("ValueError: {}", e.message()))?;
+        let out = b.raw(lines).await;
+        self.label("Listening");
+        // Let frames and replies that already arrived land before the next line
+        // looks at the screen (the Python brain yields here while it sends).
+        tokio::task::yield_now().await;
+        out.map_err(|e| format!("ValueError: {e}"))
     }
 
     // -------------------------------------------------------------- control

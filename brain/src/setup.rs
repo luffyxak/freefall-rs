@@ -96,7 +96,8 @@ fn write_private(path: &Path, body: &str) -> Result<(), String> {
 /// environment, when the environment does not already have them. Call before
 /// any thread starts.
 pub fn load_saved_keys(cfg: &Config) {
-    for spec in [&cfg.provider, &cfg.stt] {
+    let live = [&cfg.live_provider, &cfg.grounder];
+    for spec in [&cfg.provider, &cfg.stt].into_iter().chain(live.into_iter().filter(|_| cfg.live)) {
         let (vendor, _) = split_spec(spec);
         let Some(env) = key_env(&vendor) else { continue };
         let names = KEY_ENVS.iter().find(|(v, _)| *v == vendor).map(|(_, n)| *n).unwrap_or(&[]);
@@ -119,7 +120,7 @@ struct Choice {
 }
 
 const MODELS: &[Choice] = &[
-    Choice { label: "Gemini", spec: "gemini:gemini-3.1-flash-lite", note: "Google AI Studio key, cheap and fast" },
+    Choice { label: "Gemini", spec: "gemini:gemini-3.5-flash-lite", note: "Google AI Studio key, cheap and fast" },
     Choice { label: "OpenRouter", spec: "openrouter:google/gemini-3.1-flash-lite", note: "one key for many models" },
     Choice { label: "OpenAI", spec: "openai:gpt-6-luna", note: "OpenAI API key" },
     Choice { label: "Anthropic", spec: "anthropic:claude-haiku-5-5", note: "Anthropic API key (not a Claude plan)" },
@@ -210,7 +211,7 @@ fn fancy() -> bool {
 /// Header for one question: a styled step in a terminal, a numbered line otherwise.
 fn header(n: usize, title: &str, question: &str) {
     if fancy() {
-        ui::step(n, 3, title, question);
+        ui::step(n, 4, title, question);
     } else {
         println!("{n}) {question}");
     }
@@ -362,7 +363,19 @@ pub async fn run() -> Result<(), String> {
         toggle("Asks first", "3) Ask you before risky actions like send, delete or buy?", old_conf)?
     };
 
-    write_config(&path, &old, &provider, &stt_spec, &lang, confirmations)?;
+    // 4. Live mode.
+    println!();
+    let old_live = old.get("live").and_then(|v| v.as_bool()).unwrap_or(false);
+    let live_q = "Turn on Live mode (talk hands-free while Freefall watches)?";
+    header(4, "Live", live_q);
+    note("While Live is on, your microphone and screen stream to Google's Gemini Live model.");
+    note("It needs a Gemini key. Paid tier: about 2 to 3 US cents per minute while it is on.");
+    let live = toggle("Live", if fancy() { "Allow Live mode?" } else { "  Allow Live mode?" }, old_live)?;
+    if live && vendor != "gemini" {
+        ensure_key("Gemini", "GEMINI_API_KEY")?;
+    }
+
+    write_config(&path, &old, &provider, &stt_spec, &lang, confirmations, live)?;
     if fancy() {
         let voice_line = match stt_spec.as_str() {
             "off" => ui::dim("off, type tasks"),
@@ -374,6 +387,7 @@ pub async fn run() -> Result<(), String> {
             rows.push(("Language", if lang.is_empty() { ui::dim("auto") } else { lang.clone() }));
         }
         rows.push(("Asks first", if confirmations { "yes".into() } else { ui::warn("no") }));
+        rows.push(("Live", if live { format!("{}  {}", ui::accent("on"), ui::dim("Gemini Live, turn it on in the app")) } else { ui::dim("off") }));
         rows.push(("Settings", ui::dim(&stt::path_display(&path))));
         ui::card(
             "Freefall is set up",
@@ -431,6 +445,7 @@ fn write_config(
     stt_spec: &str,
     lang: &str,
     confirmations: bool,
+    live: bool,
 ) -> Result<(), String> {
     fn line(setting: String, note: &str) -> String {
         format!("{setting:<44} # {note}\n")
@@ -443,7 +458,8 @@ fn write_config(
     body += &line(format!("stt = {}", q(stt_spec)), "push to talk: whisper:base|small|turbo, openai:<model>, or off");
     body += &line(format!("stt_language = {}", q(lang)), "\"\" detects the language; or en, hi, es ...");
     body += &line(format!("confirmations = {confirmations}"), "ask before risky actions (send, delete, buy)");
-    let mine = ["provider", "stt", "stt_language", "confirmations"];
+    body += &line(format!("live = {live}"), "allow Live mode: mic and screen stream to Gemini Live");
+    let mine = ["provider", "stt", "stt_language", "confirmations", "live"];
     let kept: Vec<(&String, &toml::Value)> = old.iter().filter(|(k, _)| !mine.contains(&k.as_str())).collect();
     if !kept.is_empty() {
         body.push_str("\n# Your other settings\n");
@@ -458,6 +474,8 @@ fn write_config(
         ("max_seconds = 120", "time limit per task"),
         ("max_tokens = 600", "longest model answer per turn"),
         ("frames_per_turn = 1", "screenshots the model sees per turn"),
+        ("live_provider = \"gemini-live:gemini-4-live\"", "the Live mode model"),
+        ("grounder = \"gemini:gemini-3.5-flash-lite\"", "finds what Live mode names on screen"),
     ];
     let unused: Vec<_> =
         extra.iter().filter(|(s, _)| !kept.iter().any(|(k, _)| s.split(' ').next() == Some(k.as_str()))).collect();

@@ -28,6 +28,13 @@ pub struct Config {
     pub runs_dir: String,
     pub host: String,
     pub port: u16,
+    /// Live mode: the realtime model (Gemini Live), the grounding model that
+    /// points at described targets, the pause that ends a spoken turn, and
+    /// the opt-in that lets Live stream the mic while push-to-talk stays local.
+    pub live_provider: String,
+    pub grounder: String,
+    pub live_silence_ms: u32,
+    pub live: bool,
 }
 
 impl Default for Config {
@@ -54,6 +61,10 @@ impl Default for Config {
             runs_dir: "runs".into(),
             host: "127.0.0.1".into(),
             port: 8765,
+            live_provider: crate::live::DEFAULT_LIVE.into(),
+            grounder: "gemini:gemini-3.5-flash-lite".into(),
+            live_silence_ms: 300,
+            live: false,
         }
     }
 }
@@ -138,6 +149,12 @@ impl Config {
                 "runs_dir" => self.runs_dir = text(k, v)?,
                 "host" => self.host = text(k, v)?,
                 "port" => self.port = u16::try_from(whole(k, v)?).map_err(|_| format!("{k} must be 1 to 65535"))?,
+                "live_provider" => self.live_provider = text(k, v)?,
+                "grounder" => self.grounder = text(k, v)?,
+                "live_silence_ms" => {
+                    self.live_silence_ms = u32::try_from(whole(k, v)?).map_err(|_| format!("{k} is out of range"))?
+                }
+                "live" => self.live = flag(k, v)?,
                 other => return Err(format!("unknown setting {other:?}")),
             }
         }
@@ -179,6 +196,12 @@ impl Config {
         s!(runs_dir, "RUNS_DIR");
         if let Some(v) = env("RISK_FAST_PATH") {
             c.risk_fast_path = boolean("RISK_FAST_PATH", &v)?;
+        }
+        s!(live_provider, "LIVE_PROVIDER");
+        s!(grounder, "GROUNDER");
+        p!(live_silence_ms, "LIVE_SILENCE_MS");
+        if let Some(v) = env("LIVE") {
+            c.live = boolean("LIVE", &v)?;
         }
         if let Some(v) = env("CONFIRMATIONS") {
             c.confirmations = boolean("CONFIRMATIONS", &v)?;

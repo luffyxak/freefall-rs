@@ -10,6 +10,7 @@ pub mod gate;
 pub mod instant;
 pub mod keys;
 pub mod links;
+pub mod live;
 #[rustfmt::skip]
 pub mod patterns;
 pub mod prompt;

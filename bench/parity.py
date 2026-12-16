@@ -44,6 +44,17 @@ def jpeg(n: int) -> bytes:
 FRAMES = [jpeg(i) for i in range(64)]
 
 
+FIXTURE_AX = [
+    {"role": "AXStaticText", "value": "Fixture", "x": 907, "y": 526, "w": 54, "h": 20},
+    {"role": "AXTextField", "placeholder": "Search", "id": "search-field", "x": 907, "y": 558, "w": 259, "h": 20},
+    {"role": "AXButton", "label": "Search", "id": "search-button", "x": 1172, "y": 558, "w": 57, "h": 20},
+    {"role": "AXStaticText", "id": "result-label", "value": "Results for Jev", "x": 907, "y": 590, "w": 120, "h": 15},
+] + [
+    {"role": "AXButton", "title": f"Jev result {i}", "id": f"result-{i}", "x": 907, "y": 592 + 20 * i, "w": 90, "h": 16}
+    for i in (1, 2, 3)
+]
+
+
 @dataclass
 class Scenario:
     name: str
@@ -55,6 +66,8 @@ class Scenario:
     confirm: bool | None = True  # reply to confirm.request; None = never reply
     settle: float = 3.0  # seconds to wait for the brain to go quiet
     still: bool = False  # the screen never changes after an action
+    ax: list | None = None  # elements to answer ax.query with
+    loose_frames: bool = False  # which frame a line used depends on when frames land
 
 
 def base_create(mode="dry-run", target=None, **kw):
@@ -210,6 +223,25 @@ SCENARIOS = [
         [("event", "input.audio.end", {})],
         settle=1.0,
     ),
+    # Live mode with the scripted live model (fake:fixture): two spoken turns;
+    # targets are found in the accessibility table, then act and check run.
+    Scenario(
+        "live mode with the fake fixture",
+        base_create("background", target="Fixture", capabilities=["draw", "ax.query"]),
+        [
+            ("event", "live.start", {"provider": "fake:fixture"}),
+            ("audio", 0.8, True),
+            ("audio", 0.6, False),
+            ("sleep", 1.5),
+            ("audio", 0.8, True),
+            ("audio", 0.6, False),
+            ("sleep", 2.5),
+            ("event", "live.stop", {}),
+        ],
+        ax=FIXTURE_AX,
+        settle=2.0,
+        loose_frames=True,
+    ),
 ]
 
 
@@ -306,6 +338,8 @@ async def run_one(cmd: list[str], sc: Scenario, tmp: str) -> tuple[list[dict], f
                         results = [{"cmd_id": c["cmd_id"], "ok": True, "at": time.monotonic()} for c in d["cmds"]]
                         await ws.send(json.dumps({"type": "computer.command.results", "data": {"results": results}}))
                         await frame(ws)
+                    elif t == "ax.query" and sc.ax is not None:
+                        await ws.send(json.dumps({"type": "ax.result", "data": {"query_id": d["query_id"], "elements": sc.ax}}))
                     elif t == "confirm.request" and sc.confirm is not None:
                         await ws.send(
                             json.dumps({"type": "confirm.reply", "data": {"confirm_id": d["confirm_id"], "approved": sc.confirm}})
@@ -346,7 +380,7 @@ async def run_one(cmd: list[str], sc: Scenario, tmp: str) -> tuple[list[dict], f
     return events, elapsed
 
 
-def comparable(events: list[dict]) -> list[dict]:
+def comparable(events: list[dict], loose_frames: bool = False) -> list[dict]:
     """Drop clock re-reports. A command's clocks are re-sent when its app
     response or feedback time lands; how many re-sends happen depends on
     thread timing (it varies run to run on the Python brain too)."""
@@ -357,6 +391,12 @@ def comparable(events: list[dict]) -> list[dict]:
             if cid in seen:
                 continue
             seen.add(cid)
+        if loose_frames:
+            e = json.loads(json.dumps(e))
+            for c in e["data"].get("cmds", []):
+                c.pop("seq", None)
+                c.pop("frame_seq", None)
+            e["data"].pop("frame_seq", None)
         out.append(e)
     return out
 
@@ -378,7 +418,7 @@ def main() -> int:
         with tempfile.TemporaryDirectory() as t1, tempfile.TemporaryDirectory() as t2:
             py, _ = asyncio.run(run_one(py_cmd, sc, t1))
             rs, _ = asyncio.run(run_one(rs_cmd, sc, t2))
-        py, rs = comparable(py), comparable(rs)
+        py, rs = comparable(py, sc.loose_frames), comparable(rs, sc.loose_frames)
         same = py == rs
         failed += not same
         print(f"{'same' if same else 'DIFF'}  {sc.name}  ({len(py)} events from Python, {len(rs)} from Rust)")
